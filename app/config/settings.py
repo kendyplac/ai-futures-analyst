@@ -27,6 +27,11 @@ DEFAULT_SYMBOLS = (
     "SUIUSDT,UNIUSDT,AAVEUSDT,FILUSDT,ETCUSDT,INJUSDT,TIAUSDT"
 )
 
+# OKX instrument ids of USDT-margined perpetual swaps (same coins as the Binance list).
+DEFAULT_OKX_SYMBOLS = ",".join(
+    f"{c}-USDT-SWAP" for c in DEFAULT_SYMBOLS.replace("USDT", "").split(",")
+)
+
 DEFAULT_LOOKBACK_DAYS = {"1m": 3, "5m": 14, "15m": 30, "1h": 90, "4h": 365, "1d": 730}
 
 
@@ -46,9 +51,13 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
 
     # --- Market data (Stage 3). Public endpoints only: no exchange API keys. ---
-    market_exchange: Literal["binance_usdm"] = "binance_usdm"
+    market_exchange: Literal["binance_usdm", "okx"] = "binance_usdm"  # default for API/CLI
     market_base_url: str = "https://fapi.binance.com"
-    market_symbols: Annotated[list[str], NoDecode] = DEFAULT_SYMBOLS.split(",")
+    market_symbols: Annotated[list[str], NoDecode] = DEFAULT_SYMBOLS.split(",")  # Binance
+    # OKX (public API, no keys). Requested list only; checked against the live listing.
+    okx_base_url: str = "https://www.okx.com"
+    okx_symbols: Annotated[list[str], NoDecode] = DEFAULT_OKX_SYMBOLS.split(",")
+    okx_rate_limit_requests_per_2s: int = 8  # OKX allows 10-40 per 2s depending on endpoint
     market_timeframes: Annotated[list[str], NoDecode] = list(SUPPORTED_TIMEFRAMES)
     history_lookback_days: dict[str, int] = dict(DEFAULT_LOOKBACK_DAYS)
 
@@ -59,23 +68,23 @@ class Settings(BaseSettings):
     rate_limit_weight_per_minute: int = 1200  # deliberately below the exchange limit
     klines_page_size: int = 1000
 
-    @field_validator("market_symbols", "market_timeframes", mode="before")
+    @field_validator("market_symbols", "okx_symbols", "market_timeframes", mode="before")
     @classmethod
     def _split_csv(cls, value):
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return value
 
-    @field_validator("market_symbols")
+    @field_validator("market_symbols", "okx_symbols")
     @classmethod
     def _validate_symbols(cls, value: list[str]) -> list[str]:
         symbols = [s.strip().upper() for s in value]
         if len(set(symbols)) != len(symbols):
-            raise ValueError("market_symbols contains duplicates")
+            raise ValueError("symbol list contains duplicates")
         if not symbols:
-            raise ValueError("market_symbols must not be empty")
+            raise ValueError("symbol list must not be empty")
         if len(symbols) > MAX_SYMBOLS:
-            raise ValueError(f"market_symbols supports at most {MAX_SYMBOLS} symbols")
+            raise ValueError(f"at most {MAX_SYMBOLS} symbols supported")
         return symbols
 
     @field_validator("market_timeframes")
@@ -95,6 +104,13 @@ class Settings(BaseSettings):
         if any(v < 1 for v in value.values()):
             raise ValueError("lookback days must be >= 1")
         return {**DEFAULT_LOOKBACK_DAYS, **value}
+
+    @field_validator("okx_rate_limit_requests_per_2s")
+    @classmethod
+    def _validate_okx_rate(cls, value: int) -> int:
+        if not 1 <= value <= 40:
+            raise ValueError("okx_rate_limit_requests_per_2s must be between 1 and 40")
+        return value
 
     @field_validator("klines_page_size")
     @classmethod
@@ -128,6 +144,9 @@ class Settings(BaseSettings):
             raise ValueError("rate_limit_weight_per_minute must be >= 10")
         return value
 
+    def symbols_for(self, exchange: str) -> list[str]:
+        return self.okx_symbols if exchange == "okx" else self.market_symbols
+
     def safe_summary(self) -> dict[str, str | bool | int]:
         """Non-sensitive view of the configuration, safe to log."""
         return {
@@ -138,6 +157,7 @@ class Settings(BaseSettings):
             "telegram_configured": self.telegram_bot_token is not None,
             "market_exchange": self.market_exchange,
             "market_symbol_count": len(self.market_symbols),
+            "okx_symbol_count": len(self.okx_symbols),
             "market_timeframes": ",".join(self.market_timeframes),
         }
 

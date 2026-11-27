@@ -1,0 +1,401 @@
+"""OKX public market-data adapter for USDT-margined perpetual swaps (no API keys).
+
+Official REST domain: ``https://www.okx.com``. Endpoints used (public, GET):
+
+* ``/api/v5/public/time``              connectivity / server time
+* ``/api/v5/public/instruments``       instrument list (``instType=SWAP``)
+* ``/api/v5/market/candles``           recent candles (newest first, max 300/request)
+* ``/api/v5/market/history-candles``   older candles (newest first, max 100/request)
+* ``/api/v5/market/ticker``            last price and 24h volume
+* ``/api/v5/public/funding-rate``      funding rate
+* ``/api/v5/public/open-interest``     open interest
+* ``/api/v5/public/mark-price``        mark price
+* ``/api/v5/market/index-tickers``     index price
+
+Wire-format facts below were checked against REAL responses from this endpoint
+(recorded in ``tests/fixtures/okx_real_*.json``):
+
+* Every response is ``{"code": "0", "msg": "", "data": [...]}``. Errors come with
+  HTTP 200 and a non-"0" ``code`` (e.g. 51001 unknown instrument).
+* Candle row: ``[ts, o, h, l, c, vol_contracts, vol_base, vol_quote, confirm]``,
+  newest first. ``confirm`` "1" = closed, "0" = still forming (provisional); the
+  exchange's flag is used instead of any local clock.
+* Linear USDT swaps: ``vol_contracts * ctVal = vol_base`` (checked: 44038.44 * 0.01
+  = 440.3844 BTC). We store base-asset volume so it is comparable with Binance.
+* Bar ``1D`` opens at 16:00 UTC (UTC+8 day); ``1Dutc`` opens at 00:00 UTC, so
+  ``1Dutc`` is used for our 1d timeframe.
+* ``instCategory``: "1" crypto, "3" tokenized stocks, "4" commodities.
+"""
+
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+import httpx
+
+from app.config import Settings
+from app.market_data.errors import ExchangeError, FailureCategory
+from app.market_data.http_base import HttpExchangeAdapter
+from app.market_data.models import (
+    Candle,
+    ConnectivityReport,
+    ContractInfo,
+    FundingRate,
+    MarkPrice,
+    OpenInterest,
+    Ticker,
+)
+from app.market_data.rate_limit import WeightRateLimiter
+from app.market_data.timeframes import Timeframe, from_millis, to_millis
+from app.market_data.validation import CandleValidationError, validate_candle
+
+# Our Timeframe -> OKX "bar" parameter. NOTE "1Dutc": plain "1D" is UTC+8 aligned.
+BAR_MAP: dict[Timeframe, str] = {
+    Timeframe.M1: "1m",
+    Timeframe.M5: "5m",
+    Timeframe.M15: "15m",
+    Timeframe.H1: "1H",
+    Timeframe.H4: "4H",
+    Timeframe.D1: "1Dutc",
+}
+
+RECENT_PAGE = 300  # /market/candles max rows per request
+HISTORY_PAGE = 100  # /market/history-candles max rows per request
+MAX_CANDLES_PER_CALL = 1500
+MAX_REQUESTS_PER_CALL = 100  # safety net
+
+# OKX body-level error codes we treat specially (everything else non-"0" -> HTTP_ERROR).
+_RATE_LIMIT_CODES = {"50011", "50061"}  # too many requests
+_SERVER_CODES = {"50001", "50013", "50026"}  # service unavailable / system busy
+_TIMEOUT_CODES = {"50004"}
+_REGION_CODES = {"51155"}  # local compliance restriction (mapping not verified live)
+
+_ONE_MS = timedelta(milliseconds=1)
+_ASSET_CLASSES = {"1": "crypto", "3": "equity", "4": "commodity"}
+
+
+def _dec(value: Any, field: str) -> Decimal:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"bad decimal in {field}") from None
+    if not number.is_finite():
+        raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"non-finite {field}")
+    return number
+
+
+def _opt_dec(value: Any, field: str) -> Decimal | None:
+    return None if value in ("", None) else _dec(value, field)
+
+
+def _ts(value: Any, field: str) -> datetime:
+    try:
+        return from_millis(int(value))
+    except (TypeError, ValueError, OverflowError):
+        raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"bad timestamp in {field}") from None
+
+
+class OkxSwapAdapter(HttpExchangeAdapter):
+    name = "okx"
+    source = "okx_rest_v5"
+    pagination = "backward"  # OKX returns the newest rows first and pages with `after`
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://www.okx.com",
+        client: httpx.Client | None = None,
+        timeout_seconds: float = 10.0,
+        max_retries: int = 4,
+        backoff_base_seconds: float = 1.0,
+        backoff_max_seconds: float = 30.0,
+        jitter: float = 0.1,
+        requests_per_2s: int = 8,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        rate_limiter: WeightRateLimiter | None = None,
+    ) -> None:
+        sleep = sleep or time.sleep
+        super().__init__(
+            base_url=base_url,
+            client=client,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            backoff_max_seconds=backoff_max_seconds,
+            jitter=jitter,
+            sleep=sleep,
+            clock=clock,
+            rate_limiter=rate_limiter
+            or WeightRateLimiter(requests_per_2s, sleep=sleep, window_seconds=2.0),
+        )
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "OkxSwapAdapter":
+        return cls(
+            base_url=settings.okx_base_url,
+            timeout_seconds=settings.request_timeout_seconds,
+            max_retries=settings.retry_max_attempts,
+            backoff_base_seconds=settings.retry_backoff_base_seconds,
+            backoff_max_seconds=settings.retry_backoff_max_seconds,
+            requests_per_2s=settings.okx_rate_limit_requests_per_2s,
+        )
+
+    # ------------------------------------------------------------ envelope
+
+    def _check_payload(self, data: Any) -> ExchangeError | None:
+        if not isinstance(data, dict) or "code" not in data or not isinstance(data.get("data"), list):
+            return ExchangeError(FailureCategory.MALFORMED_RESPONSE, "unexpected envelope")
+        code = str(data["code"])
+        if code == "0":
+            return None
+        detail = f"okx_code={code}"
+        if code in _RATE_LIMIT_CODES:
+            return ExchangeError(FailureCategory.RATE_LIMITED, detail)
+        if code in _SERVER_CODES:
+            return ExchangeError(FailureCategory.SERVER_ERROR, detail)
+        if code in _TIMEOUT_CODES:
+            return ExchangeError(FailureCategory.TIMEOUT, detail)
+        if code in _REGION_CODES:
+            return ExchangeError(FailureCategory.REGIONAL_RESTRICTION, detail)
+        return ExchangeError(FailureCategory.HTTP_ERROR, detail)
+
+    def _rows(self, path: str, params: dict[str, Any]) -> list[Any]:
+        return self._get_json(path, params, weight=1)["data"]
+
+    def _first_row(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        rows = self._rows(path, params)
+        if not rows or not isinstance(rows[0], dict):
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "empty or invalid data")
+        return rows[0]
+
+    # --------------------------------------------------------- connectivity
+
+    def server_time(self) -> datetime:
+        row = self._first_row("/api/v5/public/time", {})
+        return _ts(row.get("ts"), "ts")
+
+    def check_connectivity(self) -> ConnectivityReport:
+        started = time.monotonic()
+        try:
+            server_time = self.server_time()
+        except ExchangeError as exc:
+            return ConnectivityReport(ok=False, exchange=self.name, failure_category=exc.category)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        skew = to_millis(server_time) - to_millis(self._clock())
+        return ConnectivityReport(
+            ok=True,
+            exchange=self.name,
+            server_time=server_time,
+            clock_skew_ms=skew,
+            latency_ms=latency_ms,
+        )
+
+    # ----------------------------------------------------------- instruments
+
+    def list_contracts(self) -> list[ContractInfo]:
+        """All SWAP instruments, normalized so the shared universe filter applies."""
+        contracts = []
+        for raw in self._rows("/api/v5/public/instruments", {"instType": "SWAP"}):
+            if not isinstance(raw, dict) or not isinstance(raw.get("instId"), str):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "instrument entry invalid")
+            family = str(raw.get("instFamily", ""))
+            base, _, quote = family.partition("-")
+            live = raw.get("state") == "live" and raw.get("ruleType", "normal") == "normal"
+            list_time = raw.get("listTime")
+            contracts.append(
+                ContractInfo(
+                    symbol=raw["instId"],
+                    base_asset=base,
+                    # Inverse swaps (BTC-USD-SWAP) settle in the coin and are not USDT-quoted.
+                    quote_asset=quote if raw.get("ctType") == "linear" else "USD",
+                    contract_type="PERPETUAL" if raw.get("instType") == "SWAP" else "OTHER",
+                    status="TRADING" if live else f"{raw.get('state')}/{raw.get('ruleType')}",
+                    onboard_date=_ts(list_time, "listTime") if list_time else None,
+                    asset_class=_ASSET_CLASSES.get(str(raw.get("instCategory")), "other"),
+                )
+            )
+        return contracts
+
+    # --------------------------------------------------------------- candles
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 500,
+    ) -> list[Candle]:
+        """Newest ``limit`` candles with open time in ``[start_time, end_time]``, ascending.
+
+        Pages backwards with ``after`` (OKX returns newest first): first through
+        ``/market/candles`` (recent data), then ``/market/history-candles``.
+        """
+        bar = BAR_MAP.get(timeframe)
+        if bar is None:
+            raise ExchangeError(FailureCategory.UNSUPPORTED, f"timeframe {timeframe}")
+        if not 1 <= limit <= MAX_CANDLES_PER_CALL:
+            raise ValueError(f"limit must be between 1 and {MAX_CANDLES_PER_CALL}")
+        start_ms = to_millis(start_time) if start_time else None
+        cursor = to_millis(end_time) + 1 if end_time else None  # `after` is exclusive
+        collected: dict[int, Candle] = {}
+        use_recent = True
+
+        for _ in range(MAX_REQUESTS_PER_CALL):
+            remaining = limit - len(collected)
+            if remaining <= 0:
+                break
+            page = min(RECENT_PAGE if use_recent else HISTORY_PAGE, remaining)
+            path = "/api/v5/market/candles" if use_recent else "/api/v5/market/history-candles"
+            params: dict[str, Any] = {"instId": symbol, "bar": bar, "limit": page}
+            if cursor is not None:
+                params["after"] = cursor
+            rows = self._rows(path, params)
+            if not rows:
+                if use_recent:
+                    use_recent = False  # recent window exhausted; continue in history
+                    continue
+                break
+            parsed = [self._parse_candle(symbol, timeframe, row) for row in rows]
+            oldest_ms = min(to_millis(c.open_time) for c in parsed)
+            if cursor is not None and oldest_ms >= cursor:
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "pagination did not advance")
+            reached_start = False
+            for candle in parsed:
+                open_ms = to_millis(candle.open_time)
+                if start_ms is not None and open_ms < start_ms:
+                    reached_start = True
+                    continue
+                if end_time is not None and open_ms > to_millis(end_time):
+                    continue
+                collected[open_ms] = candle
+            if reached_start:
+                break
+            cursor = oldest_ms
+            if len(rows) < page:
+                if use_recent:
+                    use_recent = False
+                else:
+                    break  # history has nothing older
+        return [collected[k] for k in sorted(collected)]
+
+    def _parse_candle(self, symbol: str, timeframe: Timeframe, row: Any) -> Candle:
+        try:
+            if not isinstance(row, list) or len(row) < 9:
+                raise ValueError("row too short")
+            open_time = from_millis(int(row[0]))
+            candle = Candle(
+                exchange=self.name,
+                symbol=symbol,
+                timeframe=timeframe,
+                open_time=open_time,
+                close_time=open_time + timeframe.delta - _ONE_MS,
+                open=Decimal(str(row[1])),
+                high=Decimal(str(row[2])),
+                low=Decimal(str(row[3])),
+                close=Decimal(str(row[4])),
+                volume=Decimal(str(row[6])),  # base-asset volume (row[5] is contracts)
+                quote_volume=Decimal(str(row[7])),
+                trade_count=None,  # OKX candles do not include a trade count
+                is_final=_confirm(row[8]),
+                source=self.source,
+            )
+            validate_candle(candle)
+        except (ValueError, TypeError, InvalidOperation, CandleValidationError, OverflowError) as exc:
+            raise ExchangeError(
+                FailureCategory.MALFORMED_RESPONSE, f"invalid candle: {exc}"
+            ) from None
+        return candle
+
+    # ------------------------------------------------- ticker / derivatives
+
+    def fetch_ticker(self, symbol: str) -> Ticker:
+        row = self._first_row("/api/v5/market/ticker", {"instId": symbol})
+        return self._ticker(row)
+
+    def fetch_tickers(self) -> dict[str, Ticker]:
+        """All SWAP tickers in one request (e.g. for later liquidity ranking)."""
+        rows = self._rows("/api/v5/market/tickers", {"instType": "SWAP"})
+        return {t.symbol: t for t in (self._ticker(r) for r in rows if isinstance(r, dict))}
+
+    def _ticker(self, row: dict[str, Any]) -> Ticker:
+        try:
+            return Ticker(
+                exchange=self.name,
+                symbol=str(row["instId"]),
+                last_price=_dec(row["last"], "last"),
+                # volCcy24h = base-asset volume for linear swaps (vol24h is in contracts)
+                volume_24h_base=_dec(row["volCcy24h"], "volCcy24h"),
+                ts=_ts(row["ts"], "ts"),
+                source=self.source,
+            )
+        except KeyError as exc:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+    def fetch_funding_rate(self, symbol: str) -> FundingRate:
+        row = self._first_row("/api/v5/public/funding-rate", {"instId": symbol})
+        try:
+            next_time = row.get("nextFundingTime")
+            return FundingRate(
+                exchange=self.name,
+                symbol=str(row["instId"]),
+                rate=_dec(row["fundingRate"], "fundingRate"),
+                funding_time=_ts(row["fundingTime"], "fundingTime"),
+                next_funding_time=_ts(next_time, "nextFundingTime") if next_time else None,
+                ts=_ts(row["ts"], "ts"),
+                source=self.source,
+            )
+        except KeyError as exc:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+    def fetch_open_interest(self, symbol: str) -> OpenInterest:
+        row = self._first_row(
+            "/api/v5/public/open-interest", {"instType": "SWAP", "instId": symbol}
+        )
+        try:
+            return OpenInterest(
+                exchange=self.name,
+                symbol=str(row["instId"]),
+                contracts=_dec(row["oi"], "oi"),
+                base_amount=_opt_dec(row.get("oiCcy"), "oiCcy"),
+                usd_value=_opt_dec(row.get("oiUsd"), "oiUsd"),
+                ts=_ts(row["ts"], "ts"),
+                source=self.source,
+            )
+        except KeyError as exc:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+    def fetch_mark_price(self, symbol: str) -> MarkPrice:
+        row = self._first_row("/api/v5/public/mark-price", {"instType": "SWAP", "instId": symbol})
+        index_price: Decimal | None = None
+        try:
+            index_id = symbol.removesuffix("-SWAP")  # BTC-USDT-SWAP -> BTC-USDT
+            index_row = self._first_row("/api/v5/market/index-tickers", {"instId": index_id})
+            index_price = _dec(index_row["idxPx"], "idxPx")
+        except ExchangeError as exc:
+            # Index price is optional ("if available"): only a clean "not found" is tolerated.
+            if exc.category is not FailureCategory.HTTP_ERROR:
+                raise
+        except KeyError:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "missing idxPx") from None
+        try:
+            return MarkPrice(
+                exchange=self.name,
+                symbol=str(row["instId"]),
+                mark_price=_dec(row["markPx"], "markPx"),
+                index_price=index_price,
+                ts=_ts(row["ts"], "ts"),
+                source=self.source,
+            )
+        except KeyError as exc:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+
+def _confirm(value: Any) -> bool:
+    if str(value) not in ("0", "1"):
+        raise ValueError("confirm flag must be 0 or 1")
+    return str(value) == "1"

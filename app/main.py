@@ -12,7 +12,7 @@ from app import __version__
 from app.config import get_settings
 from app.core.logging import configure_logging
 from app.database import check_database, get_engine
-from app.market_data.api import get_adapter, router as market_router
+from app.market_data.api import close_adapters, router as market_router
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +28,7 @@ class HealthResponse(BaseModel):
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     yield
-    if get_adapter.cache_info().currsize:
-        get_adapter().close()
-        get_adapter.cache_clear()
+    close_adapters()
 
 
 def create_app() -> FastAPI:

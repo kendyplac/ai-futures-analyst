@@ -13,8 +13,6 @@ returns HTTP 451 for the build environment's region, so nothing here has been
 verified against live responses. See ARCHITECTURE.md / README.md.
 """
 
-import logging
-import random
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -25,13 +23,11 @@ import httpx
 
 from app.config import Settings
 from app.market_data.errors import ExchangeError, FailureCategory
-from app.market_data.exchange import ExchangeAdapter
+from app.market_data.http_base import HttpExchangeAdapter
 from app.market_data.models import Candle, ConnectivityReport, ContractInfo
 from app.market_data.rate_limit import WeightRateLimiter
 from app.market_data.timeframes import Timeframe, from_millis, to_millis
 from app.market_data.validation import CandleValidationError, validate_candle
-
-logger = logging.getLogger(__name__)
 
 # Our Timeframe -> Binance "interval" parameter.
 INTERVAL_MAP: dict[Timeframe, str] = {
@@ -44,15 +40,6 @@ INTERVAL_MAP: dict[Timeframe, str] = {
 }
 
 MAX_KLINES_LIMIT = 1500
-RETRYABLE = frozenset(
-    {
-        FailureCategory.TIMEOUT,
-        FailureCategory.NETWORK,
-        FailureCategory.RATE_LIMITED,
-        FailureCategory.SERVER_ERROR,
-    }
-)
-
 
 def klines_weight(limit: int) -> int:
     """Request weight of /fapi/v1/klines for a given limit."""
@@ -65,7 +52,7 @@ def klines_weight(limit: int) -> int:
     return 10
 
 
-class BinanceUsdmAdapter(ExchangeAdapter):
+class BinanceUsdmAdapter(HttpExchangeAdapter):
     name = "binance_usdm"
     source = "binance_usdm_rest"
 
@@ -84,17 +71,18 @@ class BinanceUsdmAdapter(ExchangeAdapter):
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         rate_limiter: WeightRateLimiter | None = None,
     ) -> None:
-        self._client = client or httpx.Client(
-            base_url=base_url, timeout=timeout_seconds, headers={"User-Agent": "afa-market-data"}
+        super().__init__(
+            base_url=base_url,
+            client=client,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            backoff_base_seconds=backoff_base_seconds,
+            backoff_max_seconds=backoff_max_seconds,
+            jitter=jitter,
+            sleep=sleep,
+            clock=clock,
+            rate_limiter=rate_limiter or WeightRateLimiter(weight_per_minute, sleep=sleep),
         )
-        self._owns_client = client is None
-        self._max_retries = max_retries
-        self._backoff_base = backoff_base_seconds
-        self._backoff_max = backoff_max_seconds
-        self._jitter = jitter
-        self._sleep = sleep
-        self._clock = clock
-        self._limiter = rate_limiter or WeightRateLimiter(weight_per_minute, sleep=sleep)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "BinanceUsdmAdapter":
@@ -106,86 +94,6 @@ class BinanceUsdmAdapter(ExchangeAdapter):
             backoff_max_seconds=settings.retry_backoff_max_seconds,
             weight_per_minute=settings.rate_limit_weight_per_minute,
         )
-
-    def close(self) -> None:
-        if self._owns_client:
-            self._client.close()
-
-    # ------------------------------------------------------------------ HTTP
-
-    def _backoff_delay(self, attempt: int, retry_after: float | None) -> float:
-        delay = min(self._backoff_max, self._backoff_base * (2**attempt))
-        if retry_after is not None:
-            delay = max(delay, min(retry_after, self._backoff_max))
-        if self._jitter:
-            delay += delay * self._jitter * random.random()
-        return delay
-
-    def _classify(self, response: httpx.Response) -> ExchangeError | None:
-        code = response.status_code
-        if code == 200:
-            return None
-        if code == 451:
-            return ExchangeError(FailureCategory.REGIONAL_RESTRICTION, http_status=code)
-        if code == 418:
-            return ExchangeError(FailureCategory.IP_BANNED, http_status=code)
-        if code == 429:
-            return ExchangeError(FailureCategory.RATE_LIMITED, http_status=code)
-        if code == 403:
-            return ExchangeError(FailureCategory.ACCESS_DENIED, http_status=code)
-        if code >= 500:
-            return ExchangeError(FailureCategory.SERVER_ERROR, http_status=code)
-        detail = ""
-        try:
-            body = response.json()
-            if isinstance(body, dict) and "code" in body:
-                detail = f"exchange_code={body['code']}"
-        except ValueError:
-            pass
-        return ExchangeError(FailureCategory.HTTP_ERROR, detail, http_status=code)
-
-    def _get_json(self, path: str, params: dict[str, Any] | None, weight: int) -> Any:
-        last_error: ExchangeError | None = None
-        for attempt in range(self._max_retries + 1):
-            self._limiter.acquire(weight)
-            retry_after: float | None = None
-            try:
-                response = self._client.get(path, params=params)
-            except httpx.TimeoutException:
-                last_error = ExchangeError(FailureCategory.TIMEOUT)
-            except httpx.TransportError as exc:
-                # Only the exception type: messages can contain URLs / proxy details.
-                last_error = ExchangeError(FailureCategory.NETWORK, type(exc).__name__)
-            else:
-                error = self._classify(response)
-                if error is None:
-                    try:
-                        return response.json()
-                    except ValueError:
-                        raise ExchangeError(
-                            FailureCategory.MALFORMED_RESPONSE, "body is not JSON", http_status=200
-                        ) from None
-                last_error = error
-                header = response.headers.get("Retry-After")
-                if header is not None:
-                    try:
-                        retry_after = float(header)
-                    except ValueError:
-                        retry_after = None
-
-            last_error.attempts = attempt + 1
-            if last_error.category not in RETRYABLE or attempt >= self._max_retries:
-                raise last_error
-            delay = self._backoff_delay(attempt, retry_after)
-            logger.warning(
-                "Exchange request failed (%s), retry %d/%d in %.1fs",
-                last_error.category.value,
-                attempt + 1,
-                self._max_retries,
-                delay,
-            )
-            self._sleep(delay)
-        raise last_error  # pragma: no cover - loop always raises or returns
 
     # ------------------------------------------------------------ public API
 

@@ -7,6 +7,7 @@ Each stage is built, tested and approved before the next one starts.
 | 1 | **Foundation** ✅ | Package skeleton, settings with masked secrets, JSON logging, `GET /health`, passing tests |
 | 2 | **Database & Docker** ✅ | Dockerfile + compose with PostgreSQL; SQLAlchemy base, migrations (Alembic); health check reports DB status; tests on a test DB |
 | 3 | **Market data (Binance public)** ✅ code complete, live verification pending | REST candles for 20–30 USDT perpetuals, 6 timeframes, stored in DB; handles regional blocks gracefully (fallback source documented); rate limits; gap detection; tests with recorded fixtures |
+| 3.1 | **OKX second source** ✅ verified on the real OKX API | OKX adapter reusing the common architecture; live instrument universe (active USDT crypto swaps); candles, ticker, funding, open interest, mark/index price; exchange selection in the API; real candles stored in PostgreSQL |
 | 4 | Live streaming | WebSocket kline/ticker streaming with reconnect and backfill; data-freshness metric |
 | 5 | Technical analysis | Indicators (EMA, RSI, ATR, MACD, VWAP, etc.), multi-timeframe features, market structure (swings, trend, support/resistance); unit-tested against known values |
 | 6 | Derivatives metrics | Open interest, funding rate, long/short ratio, liquidations where available; missing data explicit |

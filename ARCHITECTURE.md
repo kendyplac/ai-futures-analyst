@@ -93,3 +93,23 @@ api.py: /market/candles reads the DB only; /market/status and /market/symbols qu
   `synthetic_test_fixture` and never mixes with real sources.
 - Data flow: exchange -> adapter (validate, UTC, Decimal) -> service (diff against DB,
   paginate) -> repository (idempotent upsert) -> database -> API / later stages.
+
+## Multiple exchanges (Stage 3.1)
+
+```
+ExchangeAdapter (ABC)
+   `-- HttpExchangeAdapter   shared: retries, exponential backoff, rate limiter, HTTP -> FailureCategory
+         |-- BinanceUsdmAdapter   (pagination: forward)
+         `-- OkxSwapAdapter       (pagination: backward; envelope errors via _check_payload)
+```
+
+- Shared and reused by every exchange: domain models, `validate_candle`, `WeightRateLimiter`,
+  `ExchangeError`/`FailureCategory`, `select_universe`, `CandleRepository`, `MarketDataService`,
+  the API and the `market_candles` table.
+- Exchange-specific code is limited to endpoints, payload parsing and mapping instruments into
+  the normalized `ContractInfo` (including `asset_class`, so non-crypto contracts are excluded).
+- `fetch_candles` has a documented contract: `pagination="forward"` returns the oldest `limit`
+  candles of a range, `"backward"` the newest; the service pages accordingly.
+- Optional ticker / funding / open-interest / mark-price calls exist on the interface and
+  raise `unsupported` where an adapter has not implemented them (Binance, for now).
+- Exchanges never substitute for each other; every request names its exchange explicitly.

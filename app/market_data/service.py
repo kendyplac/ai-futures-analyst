@@ -125,12 +125,17 @@ class MarketDataService:
         report: SeriesSyncReport,
         include_provisional: bool,
     ) -> None:
-        cursor = start
+        backward = self._adapter.pagination == "backward"
+        cursor = end if backward else start
         for _ in range(MAX_PAGES_PER_RANGE):
-            if cursor > end:
+            if (cursor < start) if backward else (cursor > end):
                 return
             candles = self._adapter.fetch_candles(
-                symbol, timeframe, start_time=cursor, end_time=end, limit=self._page_size
+                symbol,
+                timeframe,
+                start_time=start if backward else cursor,
+                end_time=cursor if backward else end,
+                limit=self._page_size,
             )
             report.requests += 1
             report.fetched += len(candles)
@@ -141,8 +146,13 @@ class MarketDataService:
             report.updated += saved.updated
             report.skipped_duplicates += saved.skipped_duplicates
             report.skipped_provisional += saved.skipped_provisional
-            next_cursor = candles[-1].open_time + timeframe.delta
-            if next_cursor <= cursor:
+            if backward:
+                next_cursor = candles[0].open_time - timeframe.delta
+                progressed = next_cursor < cursor
+            else:
+                next_cursor = candles[-1].open_time + timeframe.delta
+                progressed = next_cursor > cursor
+            if not progressed:
                 raise ExchangeError(
                     FailureCategory.MALFORMED_RESPONSE,
                     f"pagination did not advance for {symbol} {timeframe}",

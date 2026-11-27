@@ -8,6 +8,7 @@ from app.market_data.models import ContractInfo
 REQUIRED_CONTRACT_TYPE = "PERPETUAL"
 REQUIRED_QUOTE = "USDT"
 REQUIRED_STATUS = "TRADING"
+REQUIRED_ASSET_CLASS = "crypto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,8 @@ def contract_rejection_reason(contract: ContractInfo) -> str | None:
         return f"not_perpetual(contract_type={contract.contract_type or 'unknown'})"
     if contract.quote_asset != REQUIRED_QUOTE:
         return f"not_usdt_quoted(quote_asset={contract.quote_asset or 'unknown'})"
+    if contract.asset_class != REQUIRED_ASSET_CLASS:
+        return f"not_crypto(asset_class={contract.asset_class})"
     if contract.status != REQUIRED_STATUS:
         return f"not_trading(status={contract.status or 'unknown'})"
     return None

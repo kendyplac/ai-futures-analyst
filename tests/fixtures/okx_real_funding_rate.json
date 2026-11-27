@@ -1,0 +1,25 @@
+{
+ "code": "0",
+ "data": [
+  {
+   "formulaType": "withRate",
+   "fundingRate": "-0.0000077020673286",
+   "fundingTime": "1795795200000",
+   "impactValue": "20000.0000000000000000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "interestRate": "0.0001000000000000",
+   "maxFundingRate": "0.00375",
+   "method": "current_period",
+   "minFundingRate": "-0.00375",
+   "nextFundingRate": "",
+   "nextFundingTime": "1795824000000",
+   "premium": "-0.0004336464141339",
+   "prevFundingTime": "1795766400000",
+   "settFundingRate": "0.0000485542290159",
+   "settState": "settled",
+   "ts": "1795783329587"
+  }
+ ],
+ "msg": ""
+}

@@ -45,3 +45,22 @@ def test_symbol_universe_can_grow_to_100_but_not_beyond():
 def test_invalid_settings_rejected(kwargs):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **kwargs)
+
+
+def test_okx_settings_defaults_and_overrides(monkeypatch):
+    s = Settings(_env_file=None)
+    assert s.okx_base_url == "https://www.okx.com"
+    assert len(s.okx_symbols) == 25 and all(x.endswith("-USDT-SWAP") for x in s.okx_symbols)
+    assert s.symbols_for("okx") == s.okx_symbols and s.symbols_for("binance_usdm") == s.market_symbols
+    monkeypatch.setenv("AFA_OKX_SYMBOLS", "btc-usdt-swap, eth-usdt-swap")
+    monkeypatch.setenv("AFA_MARKET_EXCHANGE", "okx")
+    monkeypatch.setenv("AFA_OKX_RATE_LIMIT_REQUESTS_PER_2S", "5")
+    s = Settings(_env_file=None)
+    assert s.okx_symbols == ["BTC-USDT-SWAP", "ETH-USDT-SWAP"] and s.market_exchange == "okx"
+    assert s.okx_rate_limit_requests_per_2s == 5
+
+
+@pytest.mark.parametrize("kwargs", [{"okx_rate_limit_requests_per_2s": 0}, {"okx_rate_limit_requests_per_2s": 41}, {"okx_symbols": []}, {"market_exchange": "kraken"}])
+def test_invalid_okx_settings(kwargs):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **kwargs)

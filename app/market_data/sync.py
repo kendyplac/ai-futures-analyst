@@ -20,7 +20,12 @@ from app.market_data.timeframes import Timeframe
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync historical candles into the database.")
-    parser.add_argument("--symbols", help="comma-separated; default: AFA_MARKET_SYMBOLS")
+    parser.add_argument(
+        "--exchange",
+        choices=["binance_usdm", "okx"],
+        help="default: AFA_MARKET_EXCHANGE",
+    )
+    parser.add_argument("--symbols", help="comma-separated; default: the exchange's configured list")
     parser.add_argument("--timeframes", help="comma-separated; default: AFA_MARKET_TIMEFRAMES")
     parser.add_argument("--lookback-days", type=int, help="override lookback for all timeframes")
     parser.add_argument("--include-provisional", action="store_true")
@@ -33,14 +38,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": "AFA_DATABASE_URL is not set"}), file=sys.stderr)
         return 2
 
-    symbols = args.symbols.split(",") if args.symbols else settings.market_symbols
+    exchange = args.exchange or settings.market_exchange
+    symbols = args.symbols.split(",") if args.symbols else settings.symbols_for(exchange)
     names = args.timeframes.split(",") if args.timeframes else settings.market_timeframes
     timeframes = [Timeframe(n.strip()) for n in names]
     lookback = dict(settings.history_lookback_days)
     if args.lookback_days:
         lookback = dict.fromkeys(lookback, args.lookback_days)
 
-    adapter = create_adapter(settings)
+    adapter = create_adapter(settings, exchange)
     try:
         service = MarketDataService(
             adapter, CandleRepository(engine), page_size=settings.klines_page_size

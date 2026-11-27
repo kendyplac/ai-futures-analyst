@@ -7,6 +7,7 @@ text, URLs or traces.
 """
 
 from datetime import datetime
+from decimal import Decimal
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -26,9 +27,35 @@ from app.market_data.universe import select_universe
 router = APIRouter(prefix="/market", tags=["market"])
 
 
+ExchangeName = Literal["binance_usdm", "okx"]
+
+
 @lru_cache
-def get_adapter() -> ExchangeAdapter:
-    return create_adapter(get_settings())
+def get_adapter_for(name: str) -> ExchangeAdapter:
+    return create_adapter(get_settings(), name)
+
+
+def resolve_exchange(
+    exchange: Annotated[
+        ExchangeName | None,
+        Query(description="Exchange to use; defaults to AFA_MARKET_EXCHANGE."),
+    ] = None,
+) -> str:
+    return exchange or get_settings().market_exchange
+
+
+def get_adapter(exchange: str = Depends(resolve_exchange)) -> ExchangeAdapter:
+    return get_adapter_for(exchange)
+
+
+def close_adapters() -> None:
+    if get_adapter_for.cache_info().currsize:
+        for name in ("binance_usdm", "okx"):
+            try:
+                get_adapter_for(name).close()
+            except Exception:  # noqa: BLE001 - shutdown must not fail
+                pass
+        get_adapter_for.cache_clear()
 
 
 class ErrorBody(BaseModel):
@@ -83,20 +110,27 @@ class SymbolsResponse(BaseModel):
 
 
 @router.get("/symbols", response_model=SymbolsResponse, responses={503: {"model": ErrorResponse}})
-def market_symbols(adapter: ExchangeAdapter = Depends(get_adapter)):
+def market_symbols(
+    adapter: ExchangeAdapter = Depends(get_adapter), exchange: str = Depends(resolve_exchange)
+):
     """Configured symbols checked against the exchange's real contract listing."""
-    settings = get_settings()
+    requested = get_settings().symbols_for(exchange)
     try:
         contracts = adapter.list_contracts()
     except ExchangeError as exc:
         return _exchange_error(exc)
-    universe = select_universe(contracts, settings.market_symbols)
+    universe = select_universe(contracts, requested)
     return SymbolsResponse(
         exchange=adapter.name,
-        requested=len(settings.market_symbols),
+        requested=len(requested),
         selected=universe.selected,
         unavailable=universe.unavailable,
     )
+
+
+def _fmt(value: Decimal) -> str:
+    """Plain decimal string without the padding zeros of NUMERIC(30,10)."""
+    return format(value.normalize(), "f")
 
 
 class CandleOut(BaseModel):
@@ -124,16 +158,16 @@ class CandlesResponse(BaseModel):
 
 @router.get("/candles", response_model=CandlesResponse, responses={503: {"model": ErrorResponse}})
 def market_candles(
-    symbol: Annotated[str, Query(pattern=r"^[A-Za-z0-9]{2,20}$")],
+    symbol: Annotated[str, Query(pattern=r"^[A-Za-z0-9-]{2,40}$")],
     timeframe: Timeframe,
     limit: Annotated[int, Query(ge=1, le=1500)] = 100,
     include_provisional: bool = False,
+    exchange: str = Depends(resolve_exchange),
     engine: Engine | None = Depends(get_engine),
 ):
     """Stored candles (oldest first). Read from the database, never from the exchange."""
     if engine is None:
         return _error(503, "database_not_configured", "No database is configured.")
-    exchange = get_settings().market_exchange
     rows = CandleRepository(engine).get_candles(
         exchange,
         symbol.upper(),
@@ -150,12 +184,12 @@ def market_candles(
             CandleOut(
                 open_time=r.open_time,
                 close_time=r.close_time,
-                open=format(r.open, "f"),
-                high=format(r.high, "f"),
-                low=format(r.low, "f"),
-                close=format(r.close, "f"),
-                volume=format(r.volume, "f"),
-                quote_volume=format(r.quote_volume, "f") if r.quote_volume is not None else None,
+                open=_fmt(r.open),
+                high=_fmt(r.high),
+                low=_fmt(r.low),
+                close=_fmt(r.close),
+                volume=_fmt(r.volume),
+                quote_volume=_fmt(r.quote_volume) if r.quote_volume is not None else None,
                 trade_count=r.trade_count,
                 is_final=r.is_final,
                 source=r.source,

@@ -19,6 +19,10 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   limitations below): Binance USDⓈ-M public adapter, symbol universe, historical candle
   download into PostgreSQL, read-only `/market/*` endpoints, GitHub Actions CI.
 
+- **Stage 3.1 — OKX as a second data source** (done, **verified against the real OKX public API**
+  from the build environment): OKX USDT perpetual swaps, candles + ticker + funding rate +
+  open interest + mark/index price.
+
 No trading logic, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -163,3 +167,47 @@ messages; no URLs, traces or secrets.
 on SQLite, and also on PostgreSQL when `AFA_TEST_DATABASE_URL` is set (CI does this).
 CI (`.github/workflows/ci.yml`) runs the tests, checks migrations, builds the Docker image
 and smoke-tests `docker compose`. It needs no secrets.
+
+## OKX (Stage 3.1)
+
+Second data source, independent from Binance. Both can be used at the same time; data is
+kept apart by the `exchange` column (`binance_usdm` / `okx`) in `market_candles`, whose
+unique key is `(exchange, symbol, timeframe, open_time)`.
+
+- **API:** official public REST domain `https://www.okx.com`, no keys (none are created,
+  requested or accepted). Public data only; please follow OKX's API terms and rate limits.
+- **Real-API facts** (checked on 2026-11-27, HTTP 200 from the build environment): all of
+  `/public/instruments`, `/market/tickers`, `/market/candles`, `/public/funding-rate`,
+  `/public/open-interest`, plus `/market/history-candles`, `/public/mark-price`,
+  `/market/index-tickers`, `/public/time`.
+- **Symbols** are OKX instrument ids, e.g. `BTC-USDT-SWAP`. The universe comes from the live
+  instrument list and keeps only `state=live`, `ruleType=normal`, linear USDT swaps whose
+  `instCategory` is crypto. Tokenized stocks (`AAPL-USDT-SWAP`) and commodities
+  (`XAU-USDT-SWAP`) are reported as `not_crypto(...)`, inverse swaps as `not_usdt_quoted(...)`.
+- **Candles:** `1m 5m 15m 1H 4H 1Dutc` (the daily bar is `1Dutc`; plain `1D` opens at
+  16:00 UTC). Volume is stored in base-asset units (comparable with Binance), not contracts.
+  OKX flags each candle `confirm=1` (closed) or `0` (forming); forming candles are treated
+  as provisional exactly like Binance's. OKX candles carry no trade count (`null`).
+  History is paged backwards (`after`): `/market/candles` (≤300 rows/request) then
+  `/market/history-candles` (≤100 rows/request).
+- **Errors:** OKX reports many errors with HTTP 200 and a non-zero `code` in the body; these
+  are mapped to the same failure categories (e.g. `50011` → `rate_limited`, retried;
+  `51001` → `http_error`). HTTP 451/403/418/429/5xx map as for Binance.
+- **Extra data** (adapter methods, not stored in the database yet): `fetch_ticker`,
+  `fetch_tickers`, `fetch_funding_rate`, `fetch_open_interest`, `fetch_mark_price`
+  (mark + index price).
+
+Using it:
+
+```bash
+python -m app.market_data.sync --exchange okx                       # configured OKX symbols
+python -m app.market_data.sync --exchange okx --symbols BTC-USDT-SWAP --timeframes 15m --lookback-days 30
+# GET /market/status?exchange=okx
+# GET /market/symbols?exchange=okx
+# GET /market/candles?exchange=okx&symbol=BTC-USDT-SWAP&timeframe=15m&limit=100
+```
+
+Without the `exchange` parameter the endpoints behave as before (default
+`AFA_MARKET_EXCHANGE`, i.e. Binance). Settings: `AFA_OKX_BASE_URL`, `AFA_OKX_SYMBOLS`,
+`AFA_OKX_RATE_LIMIT_REQUESTS_PER_2S` (default 8; OKX allows 10–40 per 2 s depending on the
+endpoint); timeout, retry and backoff settings are shared with Binance.
