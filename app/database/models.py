@@ -90,3 +90,24 @@ class StreamSnapshot(Base):
     exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class ScannerRun(Base):
+    """One market-scanner run: parameters, progress, summary and per-instrument results (JSON).
+
+    Descriptive scan output only - no orders or signals. Old runs may be pruned
+    (scanner_keep_runs); market data is never touched by the scanner.
+    """
+
+    __tablename__ = "scanner_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)  # running|completed|cancelled|failed
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    params: Mapped[dict] = mapped_column(JSON, nullable=False)
+    progress: Mapped[dict] = mapped_column(JSON, nullable=False)
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    results: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(200), nullable=True)

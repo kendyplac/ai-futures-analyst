@@ -9,10 +9,11 @@ e.g. ``AFA_MARKET_SYMBOLS=BTCUSDT,ETHUSDT``. The lookback mapping is JSON,
 e.g. ``AFA_HISTORY_LOOKBACK_DAYS='{"1m": 1}'`` (missing keys keep their defaults).
 """
 
+import math
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 SUPPORTED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
@@ -31,6 +32,11 @@ DEFAULT_SYMBOLS = (
 DEFAULT_OKX_SYMBOLS = ",".join(
     f"{c}-USDT-SWAP" for c in DEFAULT_SYMBOLS.replace("USDT", "").split(",")
 )
+
+DEFAULT_SCANNER_WEIGHTS = {
+    "trend_strength": 0.25, "trend_consistency": 0.15, "timeframe_agreement": 0.20,
+    "relative_volume": 0.15, "volatility": 0.10, "structure": 0.15,
+}
 
 DEFAULT_LOOKBACK_DAYS = {"1m": 3, "5m": 14, "15m": 30, "1h": 90, "4h": 365, "1d": 730}
 
@@ -82,6 +88,33 @@ class Settings(BaseSettings):
     stream_recovery_max_candles: int = 1000  # per series, per recovery run (<= 1500)
     stream_recovery_retry_seconds: float = 30.0
 
+    # --- Market scanner (Stage 6): read-only discovery and ranking, NOT trading signals. ---
+    scanner_enabled: bool = False  # periodic scans inside the API process (manual runs always allowed)
+    scanner_exchange: Literal["okx", "binance_usdm"] = "okx"
+    scanner_interval_seconds: int = 900  # periodic scan interval when enabled
+    scanner_min_run_interval_seconds: int = 60  # cooldown between manual runs
+    scanner_max_concurrency: int = 4  # worker threads analysing instruments
+    scanner_max_symbols: int = 50  # instruments analysed per scan (largest liquidity first)
+    scanner_timeframes: Annotated[list[str], NoDecode] = ["1h", "4h", "1d"]
+    scanner_primary_timeframe: str = "1h"  # conditions/ranking are read from this timeframe
+    scanner_candles: int = 1000  # analysis window per timeframe (as GET /analysis)
+    scanner_min_candles: int = 200  # minimum stored history on the primary timeframe
+    scanner_max_staleness_bars: float = 2.0  # primary timeframe older than this -> excluded
+    scanner_min_quote_volume_24h: float = 0.0  # 0 = liquidity filter off (approximate USDT turnover)
+    scanner_min_atr_percent: float | None = None  # volatility filter on the primary timeframe
+    scanner_max_atr_percent: float | None = None
+    scanner_allowed_conditions: Annotated[list[str], NoDecode] = []  # empty = all conditions allowed
+    scanner_include_symbols: Annotated[list[str], NoDecode] = []  # empty = whole universe
+    scanner_exclude_symbols: Annotated[list[str], NoDecode] = []
+    scanner_universe_ttl_seconds: int = 3600  # instrument list refresh interval
+    scanner_fill_missing: bool = True  # fetch missing candles via REST, within the budget below
+    scanner_max_fill_series: int = 60  # REST-filled (symbol, timeframe) series per scan
+    scanner_fill_candles: int = 300  # candles requested per filled series (1 OKX request)
+    scanner_instrument_timeout_seconds: float = 120.0
+    scanner_scan_timeout_seconds: float = 1800.0
+    scanner_keep_runs: int = 50  # stored scan runs; older RUN records (not market data) are pruned
+    scanner_weights: dict[str, float] = dict(DEFAULT_SCANNER_WEIGHTS)  # partial overrides merge with defaults
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -91,7 +124,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "market_symbols", "okx_symbols", "market_timeframes",
-        "stream_symbols", "stream_timeframes", "stream_channels", mode="before",
+        "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
+        "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols", mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -192,6 +226,69 @@ class Settings(BaseSettings):
             raise ValueError("stream_recovery_max_candles must be between 1 and 1500")
         return value
 
+    @field_validator("scanner_timeframes")
+    @classmethod
+    def _validate_scanner_timeframes(cls, value: list[str]) -> list[str]:
+        bad = [t for t in value if t not in SUPPORTED_TIMEFRAMES]
+        if bad or not value:
+            raise ValueError(f"unsupported scanner timeframes {bad}; allowed: {SUPPORTED_TIMEFRAMES}")
+        return list(dict.fromkeys(value))
+
+    @field_validator("scanner_include_symbols", "scanner_exclude_symbols")
+    @classmethod
+    def _upper_symbols(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(s.strip().upper() for s in value))
+
+    @field_validator("scanner_allowed_conditions")
+    @classmethod
+    def _validate_conditions(cls, value: list[str]) -> list[str]:
+        from app.scanner.conditions import ALL_CONDITIONS  # local import: avoid a config -> scanner cycle
+
+        bad = [c for c in value if c not in ALL_CONDITIONS]
+        if bad:
+            raise ValueError(f"unknown scanner conditions {bad}; allowed: {sorted(ALL_CONDITIONS)}")
+        return list(dict.fromkeys(value))
+
+    @field_validator("scanner_weights")
+    @classmethod
+    def _validate_weights(cls, value: dict[str, float]) -> dict[str, float]:
+        from app.scanner.ranking import COMPONENTS
+
+        bad = [k for k in value if k not in COMPONENTS]
+        if bad:
+            raise ValueError(f"unknown score components {bad}; allowed: {list(COMPONENTS)}")
+        merged = {**DEFAULT_SCANNER_WEIGHTS, **value}
+        if any(not math.isfinite(w) or w < 0 for w in merged.values()) or sum(merged.values()) <= 0:
+            raise ValueError("scanner weights must be finite, >= 0 and not all zero")
+        return merged
+
+    @model_validator(mode="after")
+    def _validate_scanner(self) -> "Settings":
+        checks = [
+            (self.scanner_primary_timeframe in self.scanner_timeframes, "scanner_primary_timeframe must be one of scanner_timeframes"),
+            (60 <= self.scanner_interval_seconds <= 86400, "scanner_interval_seconds must be 60..86400"),
+            (0 <= self.scanner_min_run_interval_seconds <= 86400, "scanner_min_run_interval_seconds must be 0..86400"),
+            (1 <= self.scanner_max_concurrency <= 16, "scanner_max_concurrency must be 1..16"),
+            (1 <= self.scanner_max_symbols <= 500, "scanner_max_symbols must be 1..500"),
+            (30 <= self.scanner_candles <= 1500, "scanner_candles must be 30..1500"),
+            (30 <= self.scanner_min_candles <= self.scanner_candles, "scanner_min_candles must be 30..scanner_candles"),
+            (self.scanner_max_staleness_bars > 0, "scanner_max_staleness_bars must be > 0"),
+            (self.scanner_min_quote_volume_24h >= 0, "scanner_min_quote_volume_24h must be >= 0"),
+            (self.scanner_min_atr_percent is None or self.scanner_min_atr_percent >= 0, "scanner_min_atr_percent must be >= 0"),
+            (self.scanner_max_atr_percent is None or self.scanner_max_atr_percent > 0, "scanner_max_atr_percent must be > 0"),
+            (self.scanner_min_atr_percent is None or self.scanner_max_atr_percent is None
+             or self.scanner_min_atr_percent <= self.scanner_max_atr_percent, "scanner_min_atr_percent > scanner_max_atr_percent"),
+            (60 <= self.scanner_universe_ttl_seconds <= 86400, "scanner_universe_ttl_seconds must be 60..86400"),
+            (0 <= self.scanner_max_fill_series <= 2000, "scanner_max_fill_series must be 0..2000"),
+            (30 <= self.scanner_fill_candles <= 1500, "scanner_fill_candles must be 30..1500"),
+            (self.scanner_instrument_timeout_seconds > 0 and self.scanner_scan_timeout_seconds > 0, "scanner timeouts must be > 0"),
+            (1 <= self.scanner_keep_runs <= 10000, "scanner_keep_runs must be 1..10000"),
+        ]
+        errors = [msg for ok, msg in checks if not ok]
+        if errors:
+            raise ValueError("; ".join(errors))
+        return self
+
     @field_validator("okx_rate_limit_requests_per_2s")
     @classmethod
     def _validate_okx_rate(cls, value: int) -> int:
@@ -250,6 +347,7 @@ class Settings(BaseSettings):
             "okx_symbol_count": len(self.okx_symbols),
             "stream_enabled": self.stream_enabled,
             "stream_embedded": self.stream_embedded,
+            "scanner_enabled": self.scanner_enabled,
             "market_timeframes": ",".join(self.market_timeframes),
         }
 

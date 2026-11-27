@@ -156,5 +156,16 @@ StreamState --every N s--> stream_snapshots (1 row) --> /market/stream/*, CLI st
 
 Dependencies point one way: `technical_analysis` -> `market_data` (repository, timeframes,
 gap detection) -> `database`. Nothing in earlier stages imports it. No new third-party packages.
-Outputs are descriptive states; the future `signals` module (Stage 10) is where any decision
+Outputs are descriptive states; the future `signals` module (Stage 11) is where any decision
 logic would live, after backtesting.
+
+## Market scanner (Stage 6)
+
+`app/scanner/` sits on top of the read-only layers: `universe.py` (exchange instrument list +
+batched tickers -> eligible universe, cached), `service.py` (bounded worker pool, REST-fill budget,
+single-scan lock, cancellation, persistence in `scanner_runs`), `conditions.py` and `ranking.py`
+(pure functions over Stage 5 results), `api.py` (`/scanner/*`), `__main__.py` (CLI).
+Dependencies: scanner -> technical_analysis -> market_data -> database. It reuses the exchange
+adapters (shared, now thread-safe rate limiter), `MarketDataService.recover_recent` for fills,
+`build_series`/`analyze_series`/`compare_timeframes` for analysis and `SingleInstanceLock` for
+"one scan per exchange". No WebSocket subscriptions, no orders, no signals.

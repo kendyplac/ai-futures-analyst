@@ -32,6 +32,10 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   comparison and `GET /analysis/{exchange}/{symbol}`. Descriptive only - see
   [docs/ANALYSIS.md](docs/ANALYSIS.md).
 
+- **Stage 6 — Market scanner** (done): read-only discovery of OKX USDT perpetuals, descriptive
+  conditions, transparent attention ranking, `/scanner/*` API and CLI - see
+  [docs/SCANNER.md](docs/SCANNER.md). Scores are not trading signals or profit probabilities.
+
 No trading logic, signals, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -333,3 +337,18 @@ support/resistance zones, range events and multi-timeframe agreement from **stor
 candles (populate them first with `python -m app.market_data.sync` or the stream). Results are
 descriptive (`BULLISH_TREND`, `HIGH_VOLATILITY`, `INSUFFICIENT_DATA`, ...), never buy/sell
 signals. Formulas, warm-up periods, algorithms and limitations: [docs/ANALYSIS.md](docs/ANALYSIS.md).
+
+## Market scanner (Stage 6)
+
+```bash
+python -m app.scanner run --max-symbols 20        # read-only scan of OKX USDT perpetuals
+python -m app.scanner results --limit 10
+curl -X POST http://127.0.0.1:8000/scanner/run    # or via the API (409 if a scan runs)
+curl 'http://127.0.0.1:8000/scanner/results?limit=10'
+```
+
+The universe comes from the exchange's live instrument list (active USDT crypto perpetuals only,
+every exclusion reason recorded). Stored candles are analysed with the Stage 5 engine; missing
+data is filled via REST within a per-scan budget and the shared rate limiter. Results contain
+descriptive conditions and an attention score with every component explained. Details,
+formulas, settings and limitations: [docs/SCANNER.md](docs/SCANNER.md).

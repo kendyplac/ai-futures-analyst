@@ -16,6 +16,7 @@ from app.database import check_database, get_engine
 from app.market_data.api import close_adapters, router as market_router
 from app.market_data.stream.api import router as stream_router
 from app.technical_analysis.api import router as analysis_router
+from app.scanner.api import router as scanner_router
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,15 @@ async def _lifespan(_: FastAPI):
             # Every worker tries; the single-instance lock keeps exactly one connected.
             service = create_embedded_stream(settings, engine)
             task = asyncio.create_task(service.run(), name="embedded-stream")
+    scan_loop = None
+    if settings.scanner_enabled and engine is not None:
+        scan_loop = asyncio.create_task(_periodic_scans(settings), name="periodic-scanner")
     try:
         yield
     finally:
+        if scan_loop is not None:
+            scan_loop.cancel()
+            await asyncio.gather(scan_loop, return_exceptions=True)
         if service is not None and task is not None:
             service.request_stop()
             try:
@@ -60,6 +67,24 @@ async def _lifespan(_: FastAPI):
         close_adapters()
 
 
+async def _periodic_scans(settings) -> None:
+    """AFA_SCANNER_ENABLED: one scan every AFA_SCANNER_INTERVAL_SECONDS (skipped while one runs)."""
+    from app.scanner.api import get_scanner
+    from app.scanner.service import ScanBusyError, scan_params
+
+    while True:
+        scanner = get_scanner()
+        if scanner is not None:
+            try:
+                await scanner.start(scan_params(settings), manual=False)
+                await scanner.wait()
+            except ScanBusyError:
+                pass
+            except Exception:  # noqa: BLE001 - never kill the app
+                logger.exception("Periodic scan failed to start")
+        await asyncio.sleep(settings.scanner_interval_seconds)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -69,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(market_router)
     app.include_router(stream_router)
     app.include_router(analysis_router)
+    app.include_router(scanner_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health(engine: Engine | None = Depends(get_engine)) -> HealthResponse:

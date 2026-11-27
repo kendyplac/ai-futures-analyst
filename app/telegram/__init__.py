@@ -1,4 +1,4 @@
-"""Telegram notifications and commands. Planned for Stage 14.
+"""Telegram notifications and commands. Planned for Stage 15.
 
 Placeholder package: no logic is implemented yet.
 """
