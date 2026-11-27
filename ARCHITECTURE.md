@@ -1,0 +1,74 @@
+# Architecture
+
+Principle: a **modular monolith**. One Python package (`app/`), one module per
+responsibility, explicit one-way dependencies. Modules are split later into
+services only if there is a measured need.
+
+## Data flow
+
+```
+ market_data ──► database ◄── news ◄── (RSS / public sources)
+     │              ▲  ▲        │
+     │              │  │        ▼
+     ├─► technical_analysis   ai_analyst (news classification)
+     ├─► derivatives                │
+     │              macro ──────────┤
+     ▼                              ▼
+          signals  (features → score → LONG / SHORT / NO TRADE)
+              │
+              ▼
+            risk  (veto + levels + size proposal)
+              │
+      ┌───────┼───────────────┐
+      ▼       ▼               ▼
+  telegram  paper_trading   dashboard
+                │
+          backtesting (replays the same pipeline over stored history)
+```
+
+1. `market_data` ingests and normalizes candles, trades and tickers → `database`.
+2. `technical_analysis` and `derivatives` turn stored data into features.
+3. `news` and `macro` produce event-risk and sentiment context; `ai_analyst`
+   classifies news and writes structured commentary (never raw trade orders).
+4. `signals` combines all features into a scored decision.
+5. `risk` can veto or adjust any signal and proposes stop/target/size.
+6. Output goes to `telegram`, `paper_trading` and `dashboard`.
+7. `backtesting` replays the same signal + risk code on historical data.
+8. `monitoring` observes every step (health, errors, data freshness).
+
+## Dependency rules
+
+Arrows point to what a module may import. No cycles. `core` and `config` are
+imported by everyone and import nothing from the app.
+
+| Module | Responsibility | May depend on |
+|---|---|---|
+| `config` | Typed settings from env vars; secrets as `SecretStr` | – |
+| `core` | Logging, shared domain types, errors, utilities | `config` |
+| `database` | SQLAlchemy models, sessions, migrations, repositories | `core`, `config` |
+| `market_data` | Exchange REST/WebSocket clients, normalization, gap handling | `core`, `database` |
+| `technical_analysis` | Indicators, multi-timeframe features, market structure | `core`, `market_data` types |
+| `derivatives` | Open interest, funding, liquidations, long/short ratio | `core`, `market_data`, `database` |
+| `news` | Collect news from free sources, dedupe, store | `core`, `database` |
+| `macro` | Economic calendar, event-risk windows | `core`, `database` |
+| `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs | `core`, `news`, `macro` |
+| `signals` | Feature aggregation, scoring, decision | all analysis modules |
+| `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
+| `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
+| `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
+| `telegram` | Notifications and commands | `signals`, `paper_trading`, `monitoring` |
+| `dashboard` | Read-only web UI/API over stored data | `database`, `monitoring` |
+| `monitoring` | Health checks, data-freshness, error alerts | `core`, `database` |
+
+`app/main.py` is the composition root (FastAPI app, wiring).
+
+## Cross-cutting rules
+
+- **No fabricated data.** Missing data is represented as missing, never filled in.
+- **No execution.** Order execution does not exist and would require a separate,
+  explicitly approved stage after extensive testing.
+- **Secrets** only via environment variables, typed `SecretStr`, never logged.
+- **Graceful degradation:** if a data source is unavailable (e.g. region-blocked),
+  the system reports it and outputs NO TRADE rather than guessing.
+- **Testability:** pure logic (indicators, scoring, risk) has no I/O and is unit-tested.
+- **Storage:** PostgreSQL via SQLAlchemy. Redis only if a measured need appears.
