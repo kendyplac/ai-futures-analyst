@@ -33,7 +33,7 @@ uvicorn app.main:app --reload
 Then open `http://127.0.0.1:8000/health`:
 
 ```json
-{"status": "ok", "version": "0.1.0", "app": "AI Futures Analyst Bot", "environment": "development"}
+{"status": "ok", "version": "0.1.0", "app": "AI Futures Analyst Bot", "environment": "development", "database": "not_configured"}
 ```
 
 Run the tests: `pytest` (they use in-memory/temporary SQLite; no Postgres needed).
