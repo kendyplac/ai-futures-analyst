@@ -76,6 +76,10 @@ first run, stored only in `.local/db.env` (permissions 600) and never printed.
 
 ## After a container restart / a new container
 
+In the Claude Code cloud environment `ai-futures-analyst`, a setup script runs
+`scripts/bootstrap_env.sh` automatically whenever a **new** container is built, so the venv is
+usually already there. PostgreSQL is not started automatically: run `scripts/restore_env.sh`.
+
 | Situation | What survives | Do |
 |---|---|---|
 | Container restarted | repository files, `.venv`, `.local`, PostgreSQL data; running processes are gone | `scripts/restore_env.sh` (starts PostgreSQL again; venv install is skipped) |
