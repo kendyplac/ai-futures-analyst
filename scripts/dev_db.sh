@@ -30,8 +30,15 @@ fi
 pg_isready -h 127.0.0.1 -p 5432 >/dev/null || die "PostgreSQL is not accepting connections"
 log "PostgreSQL is accepting connections on 127.0.0.1:5432"
 
-# 2. Credentials (generated once; never printed)
+# 2. Credentials (generated once; never printed, never overwritten)
 mkdir -p "$REPO/.local"; chmod 700 "$REPO/.local"
+ROLE_EXISTS="$(psql_admin "-c \"select 1 from pg_roles where rolname='afa_dev'\"")"
+if [[ ! -s "$ENVFILE" && "$ROLE_EXISTS" == "1" ]]; then
+  die "role afa_dev already exists but .local/db.env is missing, so its password is unknown.
+  Restore .local/db.env from a backup, or reset the password deliberately (as an administrator):
+    su postgres -c \"psql -c \\\"ALTER ROLE afa_dev PASSWORD 'new-password'\\\"\"
+  and write the matching URLs to .local/db.env (see docs/ENVIRONMENT.md). Nothing was changed."
+fi
 if [[ ! -s "$ENVFILE" ]]; then
   PASS="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   umask 077
@@ -47,7 +54,7 @@ fi
 source "$ENVFILE"
 
 # 3. Role and databases (create only if missing)
-if [[ "$(psql_admin "-c \"select 1 from pg_roles where rolname='afa_dev'\"")" != "1" ]]; then
+if [[ "$ROLE_EXISTS" != "1" ]]; then
   su postgres -c "psql -v ON_ERROR_STOP=1 -q" <<SQL
 CREATE ROLE afa_dev LOGIN PASSWORD '$AFA_DEV_DB_PASSWORD';
 SQL

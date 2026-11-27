@@ -31,8 +31,18 @@ log "Python: $("$PY" --version 2>&1) ($PY)"
 
 # 2. Virtual environment
 if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -c 'import sys' 2>/dev/null; then
+  if [[ -e "$VENV" ]]; then
+    # Safety: only ever delete something that is clearly a (broken) virtual environment.
+    if [[ -f "$VENV/pyvenv.cfg" ]]; then
+      log "existing venv at $VENV is broken - recreating it"
+      rm -rf -- "$VENV"
+    elif [[ -d "$VENV" && -z "$(ls -A "$VENV")" ]]; then
+      rmdir -- "$VENV"
+    else
+      die "$VENV exists but is not a virtual environment (no pyvenv.cfg); refusing to touch it. Set AFA_VENV to another path."
+    fi
+  fi
   log "creating venv at $VENV"
-  rm -rf -- "$VENV"
   "$PY" -m venv "$VENV"
   FORCE=1
 fi
