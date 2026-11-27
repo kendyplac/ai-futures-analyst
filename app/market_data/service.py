@@ -78,6 +78,7 @@ class MarketDataService:
         lookback_days: int,
         *,
         include_provisional: bool = False,
+        lookback: timedelta | None = None,
     ) -> SeriesSyncReport:
         """Bring one (symbol, timeframe) up to date within the lookback window.
 
@@ -89,7 +90,7 @@ class MarketDataService:
         now = self._clock()
         current_open = timeframe.floor(now)
         window_end = current_open if include_provisional else current_open - timeframe.delta
-        window_start = timeframe.floor(now - timedelta(days=lookback_days))
+        window_start = timeframe.floor(now - (lookback or timedelta(days=lookback_days)))
         if window_end < window_start:
             return report
 
@@ -160,6 +161,16 @@ class MarketDataService:
             cursor = next_cursor
             if len(candles) < self._page_size:
                 return
+
+    def recover_recent(self, symbol: str, timeframe: Timeframe, max_candles: int) -> SeriesSyncReport:
+        """Fill missing closed candles inside the most recent ``max_candles`` bars (REST).
+
+        Used by the live stream after a disconnect or a detected gap. Idempotent: stored
+        candles are never re-downloaded or duplicated.
+        """
+        return self.sync_series(
+            symbol, timeframe, 1, lookback=timeframe.delta * max_candles
+        )
 
     # ------------------------------------------------------- many series
 

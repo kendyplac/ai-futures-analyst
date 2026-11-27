@@ -23,6 +23,10 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   from the build environment): OKX USDT perpetual swaps, candles + ticker + funding rate +
   open interest + mark/index price.
 
+- **Stage 4 — Real-time stream** (done): OKX public WebSocket (tickers + candles) with
+  reconnect, heartbeat, REST gap recovery, status API. Verified against the live OKX
+  WebSocket from the build environment (details in the report and the section below).
+
 No trading logic, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -211,3 +215,100 @@ Without the `exchange` parameter the endpoints behave as before (default
 `AFA_MARKET_EXCHANGE`, i.e. Binance). Settings: `AFA_OKX_BASE_URL`, `AFA_OKX_SYMBOLS`,
 `AFA_OKX_RATE_LIMIT_REQUESTS_PER_2S` (default 8; OKX allows 10–40 per 2 s depending on the
 endpoint); timeout, retry and backoff settings are shared with Binance.
+
+## Real-time stream (Stage 4)
+
+Market data only: public OKX WebSocket, **no API keys**, no orders.
+
+### What it does
+
+* Connects to `wss://ws.okx.com/ws/v5/public` (tickers) and `wss://ws.okx.com/ws/v5/business`
+  (candles; OKX serves candle channels on the *business* endpoint).
+* The instrument list comes from the live OKX instrument list (active, USDT, crypto swaps);
+  unavailable ones are reported and never subscribed.
+* Confirmed candles (`confirm=1`) are written to `market_candles` (`source=okx_ws_v5`).
+  Still-forming candles are kept in memory and in the status snapshot only, so the database
+  receives one write per closed candle, not one per update.
+* A status snapshot (health, subscriptions, freshness, reconnects, last tickers) is written
+  to the `stream_snapshots` table every few seconds; the API/CLI read it.
+
+### Running it
+
+Normal (recommended): **one separate process**.
+
+```bash
+export AFA_DATABASE_URL=postgresql+psycopg://...   # then apply migrations: alembic upgrade head
+export AFA_STREAM_SYMBOLS=BTC-USDT-SWAP,ETH-USDT-SWAP AFA_STREAM_TIMEFRAMES=1m,5m
+python -m app.market_data.stream run        # stop with Ctrl-C / SIGTERM (graceful)
+python -m app.market_data.stream status     # health JSON
+python -m app.market_data.stream latest --symbol BTC-USDT-SWAP
+# Docker:  docker compose --profile stream up --build
+```
+
+Embedded (optional): `AFA_STREAM_ENABLED=true AFA_STREAM_EMBEDDED=true` starts the stream
+inside the FastAPI process and stops it on shutdown.
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /market/stream/status?exchange=okx` | `health`, `reasons`, connections, subscriptions, `monitored_instruments`, `reconnect_count`, `last_error`, `last_message_at`, `last_ticker_at`, `last_confirmed_candle`, `uptime_seconds`, `data_age_seconds`, recovery state, counters |
+| `GET /market/stream/latest?exchange=okx[&symbol=BTC-USDT-SWAP]` | latest tickers and still-forming candles, each with `age_seconds` |
+
+Start/stop are intentionally **not** HTTP endpoints (the app has no authentication yet);
+use the process, the CLI, your supervisor (`docker compose`, systemd) or the embedded setting.
+
+`health` values: `healthy` (all connections up, all subscriptions acknowledged, ticker **and**
+candle data newer than `AFA_STREAM_STALE_AFTER_SECONDS`), `stale` (connected but data stopped),
+`degraded` (some connection/subscription missing), `disconnected`, `down` (the snapshot is no
+longer updated, i.e. the process is dead or hung), `standby`, `stopping`, `stopped`,
+`not_running`. A connection that is up but silent is never reported `healthy`.
+
+### Deployment architecture and multi-process limitation
+
+Exactly one stream per exchange must run. Every instance takes a PostgreSQL **advisory lock**
+before connecting; additional instances (a second `run`, or several uvicorn workers in embedded
+mode) stay in `standby` and retry every `AFA_STREAM_LOCK_RETRY_SECONDS`, so a crashed leader is
+replaced automatically. Limits: the guarantee needs PostgreSQL (on SQLite it only holds within
+one process); if the leader's database connection drops, it stops itself (`lock_lost`) so it
+cannot run twice; embedded mode with several workers works but gives no control over which
+worker streams, so prefer the separate process.
+
+### Reconnection and data recovery
+
+* Backoff `1s, 2s, 4s … AFA_STREAM_RECONNECT_MAX_SECONDS` with jitter; reset only after a
+  connection stayed up for `AFA_STREAM_STABLE_AFTER_SECONDS`. OKX allows 3 connection
+  requests/s per IP and 480 subscribe requests/hour per connection; subscriptions are sent in
+  batches of 20.
+* Heartbeat per OKX protocol: after `AFA_STREAM_HEARTBEAT_SECONDS` of silence the text frame
+  `ping` is sent; no reply (`pong`) within another interval means the link is dead and it
+  reconnects. OKX itself drops connections that are silent for 30 s.
+* After every reconnect all subscriptions are re-sent (acks are tracked), and the OKX
+  service-upgrade notice (code 64008) triggers a planned reconnect.
+* **Gap recovery:** after every (re)connect and whenever a gap is detected (a jump of more than
+  one bar between confirmed candles, or a bar that started without the previous one being
+  confirmed, or a failed database write) the missing closed candles are re-downloaded through
+  the existing OKX REST adapter (last `AFA_STREAM_RECOVERY_MAX_CANDLES` bars per series),
+  validated and saved. Already stored candles are never re-downloaded, overwritten or
+  duplicated; failed recoveries are retried with backoff. The disconnect period is recorded in
+  `last_disconnect` (`from`, `to`, `duration_seconds`).
+* Whichever source stores a closed candle first wins (`okx_ws_v5` or `okx_rest_v5`); stored
+  final candles are immutable.
+
+### Troubleshooting
+
+| Symptom | Meaning / action |
+|---|---|
+| `health: not_running` | no stream ever wrote a snapshot: start `python -m app.market_data.stream run` |
+| `health: down` | snapshot older than 3 × `AFA_STREAM_SNAPSHOT_INTERVAL_SECONDS` (min 10 s): process dead or hung; restart it |
+| `health: standby` | another instance holds the lock; this is normal for the second instance |
+| `health: stale` | connected but no ticker/candle data within the threshold: check `last_error`, the exchange status; very illiquid instruments can legitimately be quiet - raise `AFA_STREAM_STALE_AFTER_SECONDS` |
+| `last_error: handshake_rejected(http=…)` | the WebSocket upgrade was refused (region/network block) |
+| `last_error: connect_timeout` / `network(...)` | cannot reach `ws.okx.com:443`; check firewall/proxy |
+| `last_error: heartbeat_timeout` | connection silent and unanswered; reconnects automatically |
+| `subscriptions.failed` not empty | OKX rejected a subscription (e.g. code 60018, unknown instrument) |
+| `counters.malformed` growing | frames that failed validation were dropped; investigate if it is not ~0 |
+| `recovery.last_error` set | REST recovery is failing (see failure categories above); it keeps retrying |
+
+Limitations: only OKX is streamed (Binance is blocked in the build region); the status is
+written every `AFA_STREAM_SNAPSHOT_INTERVAL_SECONDS`, so `/market/stream/latest` is a
+snapshot, not a tick-by-tick feed; WebSocket candles for illiquid instruments update only when
+trades occur.

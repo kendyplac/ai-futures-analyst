@@ -113,3 +113,31 @@ ExchangeAdapter (ABC)
 - Optional ticker / funding / open-interest / mark-price calls exist on the interface and
   raise `unsupported` where an adapter has not implemented them (Binance, for now).
 - Exchanges never substitute for each other; every request names its exchange explicitly.
+
+## Real-time stream (Stage 4)
+
+```
+OKX public WS  --tickers-->  ConnectionManager("public")  \
+OKX business WS --candles--> ConnectionManager("business") --> StreamService._on_message
+                                   | reconnect, heartbeat,           |  parse_message (validation)
+                                   | backoff, resubscribe            v
+                                                             StreamProcessor
+                                      ticker: latest per symbol (ordered by exchange ts)
+                                      candle: open -> memory only; confirmed -> CandleRepository
+                                      gap / lost confirm / DB failure -> on_gap(series)
+                                                                      |
+              OkxSwapAdapter (REST)  <-- recovery worker <-- pending series (coalesced)
+              MarketDataService.recover_recent  -> validated, idempotent save
+
+StreamState --every N s--> stream_snapshots (1 row) --> /market/stream/*, CLI status/latest
+```
+
+* Modules: `stream/messages.py` (parsing), `connection.py` (one resilient socket),
+  `processor.py` (integrity rules), `service.py` (orchestration, leadership, recovery),
+  `state.py` (state + health rules), `snapshots.py`/`view.py`/`api.py` (read side),
+  `lock.py` (single instance), `__main__.py` (CLI).
+* Reused, not duplicated: `build_candle`/`validate_candle` (REST and WS parse candles with the
+  same code), `CandleRepository` (idempotent, final candles immutable), `OkxSwapAdapter` and
+  `MarketDataService` for recovery, `select_universe`, `Backoff`-style retry settings.
+* The stream is a single writer; the API only reads the snapshot, so any number of API workers
+  can serve status without opening exchange connections.

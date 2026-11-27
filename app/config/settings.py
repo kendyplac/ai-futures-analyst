@@ -61,6 +61,27 @@ class Settings(BaseSettings):
     market_timeframes: Annotated[list[str], NoDecode] = list(SUPPORTED_TIMEFRAMES)
     history_lookback_days: dict[str, int] = dict(DEFAULT_LOOKBACK_DAYS)
 
+    # --- Real-time stream (Stage 4): OKX public WebSocket, no API keys. ---
+    stream_enabled: bool = False  # master switch for the stream service
+    stream_embedded: bool = False  # also start it inside the FastAPI process (see README)
+    stream_exchange: Literal["okx"] = "okx"
+    stream_symbols: Annotated[list[str], NoDecode] = []  # empty -> use okx_symbols
+    stream_timeframes: Annotated[list[str], NoDecode] = ["1m"]  # candle channels to subscribe
+    stream_channels: Annotated[list[str], NoDecode] = ["tickers", "candles"]
+    stream_public_url: str = "wss://ws.okx.com/ws/v5/public"
+    stream_business_url: str = "wss://ws.okx.com/ws/v5/business"
+    stream_connect_timeout_seconds: float = 10.0
+    stream_heartbeat_seconds: float = 20.0  # idle time before sending 'ping' (OKX limit: 30 s)
+    stream_reconnect_base_seconds: float = 1.0
+    stream_reconnect_max_seconds: float = 60.0
+    stream_stable_after_seconds: float = 30.0  # connection must live this long to reset backoff
+    stream_stale_after_seconds: float = 30.0  # no data for this long => reported as stale
+    stream_snapshot_interval_seconds: float = 2.0  # how often status is written for the API
+    stream_lock_retry_seconds: float = 15.0  # standby instances retry the single-instance lock
+    stream_recover_on_connect: bool = True  # REST catch-up after every (re)connect
+    stream_recovery_max_candles: int = 1000  # per series, per recovery run (<= 1500)
+    stream_recovery_retry_seconds: float = 30.0
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -68,7 +89,10 @@ class Settings(BaseSettings):
     rate_limit_weight_per_minute: int = 1200  # deliberately below the exchange limit
     klines_page_size: int = 1000
 
-    @field_validator("market_symbols", "okx_symbols", "market_timeframes", mode="before")
+    @field_validator(
+        "market_symbols", "okx_symbols", "market_timeframes",
+        "stream_symbols", "stream_timeframes", "stream_channels", mode="before",
+    )
     @classmethod
     def _split_csv(cls, value):
         if isinstance(value, str):
@@ -104,6 +128,69 @@ class Settings(BaseSettings):
         if any(v < 1 for v in value.values()):
             raise ValueError("lookback days must be >= 1")
         return {**DEFAULT_LOOKBACK_DAYS, **value}
+
+    @field_validator("stream_symbols")
+    @classmethod
+    def _validate_stream_symbols(cls, value: list[str]) -> list[str]:
+        symbols = [s.strip().upper() for s in value]
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("stream_symbols contains duplicates")
+        if len(symbols) > MAX_SYMBOLS:
+            raise ValueError(f"at most {MAX_SYMBOLS} symbols supported")
+        return symbols
+
+    @field_validator("stream_timeframes")
+    @classmethod
+    def _validate_stream_timeframes(cls, value: list[str]) -> list[str]:
+        bad = [t for t in value if t not in SUPPORTED_TIMEFRAMES]
+        if bad or not value:
+            raise ValueError(f"unsupported stream timeframes {bad}; allowed: {SUPPORTED_TIMEFRAMES}")
+        return list(dict.fromkeys(value))
+
+    @field_validator("stream_channels")
+    @classmethod
+    def _validate_stream_channels(cls, value: list[str]) -> list[str]:
+        bad = [c for c in value if c not in ("tickers", "candles")]
+        if bad or not value:
+            raise ValueError("stream_channels must be a non-empty subset of: tickers, candles")
+        return list(dict.fromkeys(value))
+
+    @field_validator("stream_public_url", "stream_business_url")
+    @classmethod
+    def _validate_ws_url(cls, value: str) -> str:
+        if not value.startswith(("wss://", "ws://")):
+            raise ValueError("WebSocket URL must start with wss:// (or ws:// for local tests)")
+        return value
+
+    @field_validator(
+        "stream_connect_timeout_seconds",
+        "stream_reconnect_base_seconds",
+        "stream_reconnect_max_seconds",
+        "stream_stable_after_seconds",
+        "stream_stale_after_seconds",
+        "stream_snapshot_interval_seconds",
+        "stream_lock_retry_seconds",
+        "stream_recovery_retry_seconds",
+    )
+    @classmethod
+    def _positive_stream_float(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("must be > 0")
+        return value
+
+    @field_validator("stream_heartbeat_seconds")
+    @classmethod
+    def _validate_heartbeat(cls, value: float) -> float:
+        if not 1 <= value < 30:
+            raise ValueError("stream_heartbeat_seconds must be >= 1 and < 30 (OKX closes idle connections after 30 s)")
+        return value
+
+    @field_validator("stream_recovery_max_candles")
+    @classmethod
+    def _validate_recovery_candles(cls, value: int) -> int:
+        if not 1 <= value <= 1500:
+            raise ValueError("stream_recovery_max_candles must be between 1 and 1500")
+        return value
 
     @field_validator("okx_rate_limit_requests_per_2s")
     @classmethod
@@ -144,6 +231,9 @@ class Settings(BaseSettings):
             raise ValueError("rate_limit_weight_per_minute must be >= 10")
         return value
 
+    def stream_symbol_list(self) -> list[str]:
+        return self.stream_symbols or self.okx_symbols
+
     def symbols_for(self, exchange: str) -> list[str]:
         return self.okx_symbols if exchange == "okx" else self.market_symbols
 
@@ -158,6 +248,8 @@ class Settings(BaseSettings):
             "market_exchange": self.market_exchange,
             "market_symbol_count": len(self.market_symbols),
             "okx_symbol_count": len(self.okx_symbols),
+            "stream_enabled": self.stream_enabled,
+            "stream_embedded": self.stream_embedded,
             "market_timeframes": ",".join(self.market_timeframes),
         }
 

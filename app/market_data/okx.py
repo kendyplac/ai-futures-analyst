@@ -285,31 +285,11 @@ class OkxSwapAdapter(HttpExchangeAdapter):
 
     def _parse_candle(self, symbol: str, timeframe: Timeframe, row: Any) -> Candle:
         try:
-            if not isinstance(row, list) or len(row) < 9:
-                raise ValueError("row too short")
-            open_time = from_millis(int(row[0]))
-            candle = Candle(
-                exchange=self.name,
-                symbol=symbol,
-                timeframe=timeframe,
-                open_time=open_time,
-                close_time=open_time + timeframe.delta - _ONE_MS,
-                open=Decimal(str(row[1])),
-                high=Decimal(str(row[2])),
-                low=Decimal(str(row[3])),
-                close=Decimal(str(row[4])),
-                volume=Decimal(str(row[6])),  # base-asset volume (row[5] is contracts)
-                quote_volume=Decimal(str(row[7])),
-                trade_count=None,  # OKX candles do not include a trade count
-                is_final=_confirm(row[8]),
-                source=self.source,
-            )
-            validate_candle(candle)
-        except (ValueError, TypeError, InvalidOperation, CandleValidationError, OverflowError) as exc:
+            return build_candle(symbol, timeframe, row, exchange=self.name, source=self.source)
+        except CANDLE_ERRORS as exc:
             raise ExchangeError(
                 FailureCategory.MALFORMED_RESPONSE, f"invalid candle: {exc}"
             ) from None
-        return candle
 
     # ------------------------------------------------- ticker / derivatives
 
@@ -393,6 +373,40 @@ class OkxSwapAdapter(HttpExchangeAdapter):
             )
         except KeyError as exc:
             raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+
+CANDLE_ERRORS = (ValueError, TypeError, InvalidOperation, CandleValidationError, OverflowError)
+
+
+def build_candle(
+    symbol: str, timeframe: Timeframe, row: Any, *, exchange: str = "okx", source: str = "okx_rest_v5"
+) -> Candle:
+    """Build and validate a Candle from an OKX candle row (REST and WebSocket share this).
+
+    Row: ``[ts, o, h, l, c, vol_contracts, vol_base, vol_quote, confirm]``. Raises one of
+    ``CANDLE_ERRORS`` on malformed input.
+    """
+    if not isinstance(row, list) or len(row) < 9:
+        raise ValueError("row too short")
+    open_time = from_millis(int(row[0]))
+    candle = Candle(
+        exchange=exchange,
+        symbol=symbol,
+        timeframe=timeframe,
+        open_time=open_time,
+        close_time=open_time + timeframe.delta - _ONE_MS,
+        open=Decimal(str(row[1])),
+        high=Decimal(str(row[2])),
+        low=Decimal(str(row[3])),
+        close=Decimal(str(row[4])),
+        volume=Decimal(str(row[6])),  # base-asset volume (row[5] is contracts)
+        quote_volume=Decimal(str(row[7])),
+        trade_count=None,  # OKX candles do not include a trade count
+        is_final=_confirm(row[8]),
+        source=source,
+    )
+    validate_candle(candle)
+    return candle
 
 
 def _confirm(value: Any) -> bool:

@@ -11,6 +11,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    JSON,
     Integer,
     Numeric,
     String,
@@ -75,3 +76,17 @@ class MarketCandle(Base):
     is_final: Mapped[bool] = mapped_column(Boolean, nullable=False)
     source: Mapped[str] = mapped_column(String(32), nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow, nullable=False)
+
+
+class StreamSnapshot(Base):
+    """Latest status/data snapshot of a running market-data stream (one row per exchange).
+
+    Written by the stream process every few seconds and read by the API, so any
+    API worker can report the stream's state. Contains no secrets.
+    """
+
+    __tablename__ = "stream_snapshots"
+
+    exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)

@@ -36,5 +36,21 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Real-time OKX stream (Stage 4). Optional: `docker compose --profile stream up --build`.
+  # Run exactly ONE of these; a second instance waits in standby (PostgreSQL advisory lock).
+  stream:
+    build: .
+    profiles: ["stream"]
+    command: ["python", "-m", "app.market_data.stream", "run"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      AFA_STREAM_ENABLED: "true"
+      AFA_LOG_LEVEL: ${AFA_LOG_LEVEL:-INFO}
+      AFA_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-afa}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-afa}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:
