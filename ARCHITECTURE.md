@@ -71,4 +71,5 @@ imported by everyone and import nothing from the app.
 - **Graceful degradation:** if a data source is unavailable (e.g. region-blocked),
   the system reports it and outputs NO TRADE rather than guessing.
 - **Testability:** pure logic (indicators, scoring, risk) has no I/O and is unit-tested.
-- **Storage:** PostgreSQL via SQLAlchemy. Redis only if a measured need appears.
+- **Storage:** PostgreSQL via SQLAlchemy 2.x; schema changes only through Alembic migrations (`alembic/versions`). The app never creates tables itself. Redis only if a measured need appears.
+- **Database URL** is a secret (`AFA_DATABASE_URL`); health checks log only exception types, never connection strings.

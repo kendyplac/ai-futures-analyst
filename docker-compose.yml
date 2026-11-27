@@ -1,0 +1,40 @@
+# Usage: copy .env.example to .env, set POSTGRES_PASSWORD, then `docker compose up --build`.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-afa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-afa}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # No ports published: the database is reachable only from other containers.
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      AFA_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-afa}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-afa}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    build: .
+    environment:
+      AFA_ENVIRONMENT: ${AFA_ENVIRONMENT:-development}
+      AFA_LOG_LEVEL: ${AFA_LOG_LEVEL:-INFO}
+      AFA_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-afa}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-afa}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

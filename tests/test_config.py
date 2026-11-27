@@ -17,7 +17,7 @@ def test_health_exposes_only_whitelisted_fields():
     from app.main import app
 
     body = TestClient(app).get("/health").json()
-    assert set(body) == {"status", "version", "app", "environment"}
+    assert set(body) == {"status", "version", "app", "environment", "database"}
 
 
 def test_log_redaction():

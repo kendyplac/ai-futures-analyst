@@ -1,4 +1,6 @@
-"""SQLAlchemy models, sessions and migrations. Planned for Stage 2.
+"""Database layer: SQLAlchemy base, engine/session helpers and models."""
 
-Placeholder package: no logic is implemented yet.
-"""
+from app.database.base import Base
+from app.database.session import check_database, get_engine, get_session_factory
+
+__all__ = ["Base", "check_database", "get_engine", "get_session_factory"]

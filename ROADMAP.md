@@ -5,7 +5,7 @@ Each stage is built, tested and approved before the next one starts.
 | # | Stage | Completion criteria |
 |---|---|---|
 | 1 | **Foundation** ✅ | Package skeleton, settings with masked secrets, JSON logging, `GET /health`, passing tests |
-| 2 | Database & Docker | Dockerfile + compose with PostgreSQL; SQLAlchemy base, migrations (Alembic); health check reports DB status; tests on a test DB |
+| 2 | **Database & Docker** ✅ | Dockerfile + compose with PostgreSQL; SQLAlchemy base, migrations (Alembic); health check reports DB status; tests on a test DB |
 | 3 | Market data (Binance public) | REST candles for 20–30 USDT perpetuals, 6 timeframes, stored in DB; handles regional blocks gracefully (fallback source documented); rate limits; gap detection; tests with recorded fixtures |
 | 4 | Live streaming | WebSocket kline/ticker streaming with reconnect and backfill; data-freshness metric |
 | 5 | Technical analysis | Indicators (EMA, RSI, ATR, MACD, VWAP, etc.), multi-timeframe features, market structure (swings, trend, support/resistance); unit-tested against known values |

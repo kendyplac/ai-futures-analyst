@@ -11,8 +11,11 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
 
 ## Status
 
-**Stage 1 — Foundation** (done): project skeleton, configuration, logging,
-`GET /health`, tests. No market data, trading logic, AI or Telegram yet.
+- **Stage 1 — Foundation** (done): skeleton, configuration, logging, `GET /health`, tests.
+- **Stage 2 — Database & Docker** (done): PostgreSQL + SQLAlchemy + Alembic migrations,
+  Dockerfile, docker-compose, DB status in `/health`.
+
+No market data, trading logic, AI or Telegram yet.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -33,7 +36,21 @@ Then open `http://127.0.0.1:8000/health`:
 {"status": "ok", "version": "0.1.0", "app": "AI Futures Analyst Bot", "environment": "development"}
 ```
 
-Run the tests: `pytest`
+Run the tests: `pytest` (they use in-memory/temporary SQLite; no Postgres needed).
+
+## Run with Docker (app + PostgreSQL)
+
+```bash
+cp .env.example .env     # then set POSTGRES_PASSWORD in .env
+docker compose up --build
+```
+
+Compose starts PostgreSQL, applies migrations (`alembic upgrade head`), then starts
+the app on `127.0.0.1:8000`. The database port is not published to the host.
+`/health` reports `"database": "ok" | "unavailable" | "not_configured"`;
+status is `"degraded"` when a configured database is unreachable.
+
+Migrations manually (with `AFA_DATABASE_URL` set): `alembic upgrade head`.
 
 ## Configuration and secrets
 
