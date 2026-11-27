@@ -73,3 +73,23 @@ imported by everyone and import nothing from the app.
 - **Testability:** pure logic (indicators, scoring, risk) has no I/O and is unit-tested.
 - **Storage:** PostgreSQL via SQLAlchemy 2.x; schema changes only through Alembic migrations (`alembic/versions`). The app never creates tables itself. Redis only if a measured need appears.
 - **Database URL** is a secret (`AFA_DATABASE_URL`); health checks log only exception types, never connection strings.
+
+## Market data module (Stage 3)
+
+```
+ExchangeAdapter (ABC)  <-- BinanceUsdmAdapter (httpx, retries, rate limiter, validation)
+        |
+MarketDataService ---> universe.select_universe (real listing -> selected / unavailable)
+        |          \--> gaps.find_missing_ranges
+        v
+CandleRepository ---> market_candles (PostgreSQL NUMERIC, UTC, unique per candle)
+        ^
+api.py: /market/candles reads the DB only; /market/status and /market/symbols query the adapter
+```
+
+- New exchanges: implement `ExchangeAdapter`, register it in `create_adapter`. The
+  configured exchange is the only one used; there is no automatic fallback.
+- Candles carry `exchange`, `source` and `is_final`. Test data is labelled
+  `synthetic_test_fixture` and never mixes with real sources.
+- Data flow: exchange -> adapter (validate, UTC, Decimal) -> service (diff against DB,
+  paginate) -> repository (idempotent upsert) -> database -> API / later stages.

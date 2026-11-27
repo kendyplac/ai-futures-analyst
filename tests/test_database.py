@@ -81,3 +81,18 @@ def test_health_database_down_is_degraded_without_leaking_url():
     assert r.status_code == 200
     assert r.json()["status"] == "degraded"
     assert "secret-path" not in r.text
+
+
+def test_migrations_match_models_exactly(tmp_path):
+    """After `upgrade head` the schema has no differences from the ORM models."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    url = f"sqlite:///{tmp_path / 'consistency.db'}"
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "alembic"))
+    cfg.attributes["sqlalchemy_url"] = url
+    command.upgrade(cfg, "head")
+    with create_engine(url).connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn), Base.metadata)
+    assert diff == []

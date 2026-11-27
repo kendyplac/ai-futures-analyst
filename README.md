@@ -15,7 +15,11 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
 - **Stage 2 — Database & Docker** (done): PostgreSQL + SQLAlchemy + Alembic migrations,
   Dockerfile, docker-compose, DB status in `/health`.
 
-No market data, trading logic, AI or Telegram yet.
+- **Stage 3 — Market data** (code complete; **not verified against live Binance data**, see
+  limitations below): Binance USDⓈ-M public adapter, symbol universe, historical candle
+  download into PostgreSQL, read-only `/market/*` endpoints, GitHub Actions CI.
+
+No trading logic, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -58,3 +62,104 @@ Migrations manually (with `AFA_DATABASE_URL` set): `alembic upgrade head`.
 - Real `.env` files are git-ignored. **Never commit keys or tokens.**
 - Secrets are typed as `SecretStr`, so they are masked in `repr()`, logs and
   API responses. Log output also redacts `key=value` secret patterns.
+
+## Market data (Stage 3)
+
+### Data source and limitations
+
+- Source: **Binance USDⓈ-M Futures public REST API** (`https://fapi.binance.com`):
+  `/fapi/v1/ping`, `/fapi/v1/time`, `/fapi/v1/exchangeInfo`, `/fapi/v1/klines`.
+  No API keys are used or accepted.
+- **Regional restriction:** Binance answers HTTP 451 from some regions (this includes the
+  cloud environment this project was built in). In that case the system reports
+  `regional_restriction`, stores nothing and **does not fall back to another exchange**.
+  Run the sync from a server in a permitted region.
+- Endpoint details (parameters, row layout, weights) were implemented from knowledge of the
+  public API; the official docs could not be fetched at build time. Treat them as
+  "needs verification on the first real run".
+- The in-progress candle is "provisional" and is never stored as final.
+  Final/provisional detection uses this server's clock; keep it NTP-synced
+  (`/market/status` shows `clock_skew_ms`).
+
+### How symbols are selected
+
+`AFA_MARKET_SYMBOLS` is only a *requested* list (default: 25 large USDT perpetuals, up to
+100 allowed). On every run it is checked against the exchange's real `exchangeInfo`: only
+contracts with `contractType=PERPETUAL`, `quoteAsset=USDT`, `status=TRADING` are used.
+Everything else is reported with a reason (`not_listed`, `not_trading(status=…)`,
+`not_perpetual(…)`, `not_usdt_quoted(…)`). Liquidity is not measured yet; the default list is
+a starting point, not a ranking.
+
+### How historical candles are downloaded and stored
+
+Timeframes: `1m 5m 15m 1h 4h 1d` (mapped to Binance intervals in the adapter).
+For each symbol × timeframe the service looks at what is already stored inside the lookback
+window and downloads only what is missing: older head, interior gaps, newer tail. Requests
+are paginated (`AFA_KLINES_PAGE_SIZE`, max 1500), rate-limited by a client-side weight
+budget, and retried with exponential backoff on timeouts, network errors, HTTP 429 (honours
+`Retry-After`) and 5xx. HTTP 451/418/403/4xx and invalid payloads are not retried. A
+regional restriction or IP ban aborts the whole run immediately.
+
+Every candle is validated (finite positive prices, high/low consistent, aligned to the
+timeframe in UTC, ≤10 decimals) before storage; invalid data is rejected, never "fixed".
+Table `market_candles`: exact `NUMERIC(30,10)` prices/volumes, UTC timestamps,
+`is_final`, `source`, `ingested_at`; unique on `(exchange, symbol, timeframe, open_time)`.
+Final candles are immutable; re-running is idempotent.
+
+Run a sync (needs `AFA_DATABASE_URL`; run from a permitted region):
+
+```bash
+python -m app.market_data.sync                              # configured symbols/timeframes
+python -m app.market_data.sync --symbols BTCUSDT --timeframes 1h --lookback-days 7
+```
+
+It prints a JSON report (per series: requests, fetched, inserted, duplicates skipped,
+remaining gaps, error category) and exits non-zero on any failure.
+
+### API (read-only)
+
+| Endpoint | What it does |
+|---|---|
+| `GET /market/status` | Live exchange connectivity: `status` `ok`/`unavailable`, `failure_category`, `server_time`, `clock_skew_ms`, `latency_ms`. |
+| `GET /market/symbols` | Configured symbols checked against the live listing: `selected` and `unavailable` (with reasons). `503` if the exchange cannot be reached. |
+| `GET /market/candles?symbol=BTCUSDT&timeframe=15m&limit=100[&include_provisional=true]` | Stored candles, oldest first, **from the database only**. Numbers are strings (exact decimals). `limit` 1–1500. `422` on bad parameters. |
+
+Error bodies look like `{"error": {"category": "...", "message": "..."}}` with fixed
+messages; no URLs, traces or secrets.
+
+### Configuration (environment variables)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AFA_MARKET_EXCHANGE` | `binance_usdm` | Exchange adapter |
+| `AFA_MARKET_BASE_URL` | `https://fapi.binance.com` | API base URL |
+| `AFA_MARKET_SYMBOLS` | 25 symbols | Comma-separated requested symbols (max 100) |
+| `AFA_MARKET_TIMEFRAMES` | all six | Comma-separated |
+| `AFA_HISTORY_LOOKBACK_DAYS` | `{"1m":3,"5m":14,"15m":30,"1h":90,"4h":365,"1d":730}` | JSON; partial overrides allowed |
+| `AFA_REQUEST_TIMEOUT_SECONDS` | `10` | Per request |
+| `AFA_RETRY_MAX_ATTEMPTS` | `4` | Retries after the first try |
+| `AFA_RETRY_BACKOFF_BASE_SECONDS` / `_MAX_SECONDS` | `1` / `30` | Exponential backoff |
+| `AFA_RATE_LIMIT_WEIGHT_PER_MINUTE` | `1200` | Client-side budget (exchange limit is higher) |
+| `AFA_KLINES_PAGE_SIZE` | `1000` | Candles per request (≤1500) |
+| `AFA_DATABASE_URL` | – | Secret; PostgreSQL URL |
+
+### How to interpret failures
+
+| `failure_category` | Meaning | What to do |
+|---|---|---|
+| `regional_restriction` | HTTP 451, this server's region is blocked | Use a server in a permitted region. Not retried. |
+| `ip_banned` | HTTP 418 | Stop; wait for the ban to expire; lower the rate budget. |
+| `rate_limited` | HTTP 429 persisted after retries | Lower `AFA_RATE_LIMIT_WEIGHT_PER_MINUTE`. |
+| `access_denied` | HTTP 403 | Network/WAF block. |
+| `timeout` / `network` | No response / connection failure | Usually transient; retried. |
+| `server_error` | HTTP 5xx | Exchange-side; retried. |
+| `http_error` | Other 4xx (e.g. invalid symbol) | Check the symbol/parameters. |
+| `malformed_response` | Payload failed validation | Nothing stored; investigate. |
+
+### Tests
+
+`pytest` runs everything offline with mocked exchange responses and SYNTHETIC candles
+(source label `synthetic_test_fixture`; see `tests/fixtures/README.md`). Database tests run
+on SQLite, and also on PostgreSQL when `AFA_TEST_DATABASE_URL` is set (CI does this).
+CI (`.github/workflows/ci.yml`) runs the tests, checks migrations, builds the Docker image
+and smoke-tests `docker compose`. It needs no secrets.

@@ -1,14 +1,26 @@
 """ORM models.
 
-Stage 2 only defines infrastructure tables. Market-data tables arrive in Stage 3.
+Infrastructure tables (Stage 2) and market data (Stage 3).
 """
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
+from app.database.types import UTCDateTime
 
 
 def _utcnow() -> datetime:
@@ -27,3 +39,39 @@ class SystemEvent(Base):
     level: Mapped[str] = mapped_column(String(16), nullable=False)
     source: Mapped[str] = mapped_column(String(64), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class MarketCandle(Base):
+    """One OHLCV candle from an exchange.
+
+    Prices/volumes are NUMERIC (exact decimals), never floats. ``is_final`` is
+    False for provisional (still-forming) candles, which may be overwritten;
+    final candles are immutable. The unique constraint doubles as the index for
+    the main access path (exchange, symbol, timeframe, time range).
+    """
+
+    __tablename__ = "market_candles"
+    __table_args__ = (
+        UniqueConstraint(
+            "exchange", "symbol", "timeframe", "open_time", name="uq_market_candles_series_open_time"
+        ),
+        CheckConstraint("high >= low", name="high_gte_low"),
+        CheckConstraint("volume >= 0", name="volume_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    open_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    close_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    open: Mapped[Decimal] = mapped_column(Numeric(30, 10), nullable=False)
+    high: Mapped[Decimal] = mapped_column(Numeric(30, 10), nullable=False)
+    low: Mapped[Decimal] = mapped_column(Numeric(30, 10), nullable=False)
+    close: Mapped[Decimal] = mapped_column(Numeric(30, 10), nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Numeric(30, 10), nullable=False)
+    quote_volume: Mapped[Decimal | None] = mapped_column(Numeric(30, 10), nullable=True)
+    trade_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_final: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow, nullable=False)
