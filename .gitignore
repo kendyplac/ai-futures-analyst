@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local environment (scripts/bootstrap_env.sh, scripts/dev_db.sh)
+.local/

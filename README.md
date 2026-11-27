@@ -34,6 +34,10 @@ for the module design.
 
 ## Quick start (needs Python 3.12+)
 
+Fastest way (also after a container restart): `scripts/restore_env.sh` - see
+[docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for a step-by-step guide.
+
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate
