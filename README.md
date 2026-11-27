@@ -27,7 +27,12 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   reconnect, heartbeat, REST gap recovery, status API. Verified against the live OKX
   WebSocket from the build environment (details in the report and the section below).
 
-No trading logic, AI, news or Telegram yet. The system never places orders.
+- **Stage 5 — Analytical core** (done): read-only indicators (EMA 20/50/200, RSI, MACD, ATR, ADX,
+  Bollinger, volume SMA, relative volume, VWAP, OBV), market structure, multi-timeframe
+  comparison and `GET /analysis/{exchange}/{symbol}`. Descriptive only - see
+  [docs/ANALYSIS.md](docs/ANALYSIS.md).
+
+No trading logic, signals, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -316,3 +321,15 @@ Limitations: only OKX is streamed (Binance is blocked in the build region); the 
 written every `AFA_STREAM_SNAPSHOT_INTERVAL_SECONDS`, so `/market/stream/latest` is a
 snapshot, not a tick-by-tick feed; WebSocket candles for illiquid instruments update only when
 trades occur.
+
+## Analysis (Stage 5)
+
+```bash
+curl 'http://127.0.0.1:8000/analysis/okx/BTC-USDT-SWAP?timeframes=15m,1h,4h,1d'
+```
+
+Computes indicators, trend / volatility / volume states, swing structure, historical
+support/resistance zones, range events and multi-timeframe agreement from **stored, closed**
+candles (populate them first with `python -m app.market_data.sync` or the stream). Results are
+descriptive (`BULLISH_TREND`, `HIGH_VOLATILITY`, `INSUFFICIENT_DATA`, ...), never buy/sell
+signals. Formulas, warm-up periods, algorithms and limitations: [docs/ANALYSIS.md](docs/ANALYSIS.md).

@@ -15,6 +15,7 @@ from app.core.logging import configure_logging
 from app.database import check_database, get_engine
 from app.market_data.api import close_adapters, router as market_router
 from app.market_data.stream.api import router as stream_router
+from app.technical_analysis.api import router as analysis_router
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, version=__version__, lifespan=_lifespan)
     app.include_router(market_router)
     app.include_router(stream_router)
+    app.include_router(analysis_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health(engine: Engine | None = Depends(get_engine)) -> HealthResponse:

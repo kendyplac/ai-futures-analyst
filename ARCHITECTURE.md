@@ -141,3 +141,20 @@ StreamState --every N s--> stream_snapshots (1 row) --> /market/stream/*, CLI st
   `MarketDataService` for recovery, `select_universe`, `Backoff`-style retry settings.
 * The stream is a single writer; the API only reads the snapshot, so any number of API workers
   can serve status without opening exchange connections.
+
+## Analytical engine (Stage 5)
+
+`app/technical_analysis/` (the module reserved for it since Stage 1) is a read-only consumer of
+`market_candles`:
+
+* `indicators.py` - pure functions on float lists (no I/O, no state); `None` = not defined.
+* `series.py` - converts stored candles into a clean series and records data-quality problems
+  (duplicates, invalid rows, gaps, zero volume, provisional candles) as warnings.
+* `structure.py` - swing points, swing structure, zones, consolidation, range events.
+* `engine.py` - `AnalysisEngine` (reads through `CandleRepository`) and `analyze_series`.
+* `mtf.py` - multi-timeframe comparison. `api.py` - `GET /analysis/{exchange}/{symbol}`.
+
+Dependencies point one way: `technical_analysis` -> `market_data` (repository, timeframes,
+gap detection) -> `database`. Nothing in earlier stages imports it. No new third-party packages.
+Outputs are descriptive states; the future `signals` module (Stage 10) is where any decision
+logic would live, after backtesting.

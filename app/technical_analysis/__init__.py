@@ -1,4 +1,4 @@
-"""Indicators and market structure analysis. Planned for Stage 5.
+"""Read-only analytical engine: indicators, market structure, multi-timeframe comparison.
 
-Placeholder package: no logic is implemented yet.
+Descriptive analysis of stored candles only - no trading, no signals, no recommendations.
 """
