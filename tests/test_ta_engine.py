@@ -40,11 +40,14 @@ def test_duplicates_are_removed_and_reported():
 def test_invalid_values_are_excluded_not_repaired(field, value):
     cs = candles_from_closes(flat_closes(60))
     cs[30] = replace(cs[30], **{field: value})
-    s = build_series(cs, TF)
+    s = build_series(cs, TF, contiguous_only=False)
     assert len(s) == 59 and s.invalid_removed == 1
     assert all(math.isfinite(x) for x in s.close + s.high + s.low + s.volume)
     w = {x.code for x in s.warnings}
     assert "INVALID_CANDLES" in w and "MISSING_CANDLES" in w  # the hole it leaves is also reported
+    # default: only the contiguous part after the hole is analysed
+    d = build_series(cs, TF)
+    assert len(d) == 29 and d.excluded_before_last_gap == 30 and d.open_time[0] == cs[31].open_time
 
 
 def test_missing_candles_detected():
@@ -88,14 +91,25 @@ def test_too_few_candles_is_insufficient_without_fake_values():
 def test_partial_history_reports_exact_requirements():
     cs = candles_from_closes(trend_closes(120, 1.0))
     r = analyze_series(build_series(cs, TF), now_after(cs))
-    assert r["status"] == "PARTIAL" and "PARTIAL_HISTORY" in codes(r)
+    assert r["status"] == "PARTIAL" and {"PARTIAL_HISTORY", "INDICATOR_NOT_CONVERGED"} <= codes(r)
     e200 = r["indicators"]["ema_200"]
-    assert e200 == {"value": None, "status": "INSUFFICIENT_DATA", "required_candles": 200, "available_candles": 120}
-    assert r["indicators"]["ema_50"]["status"] == "OK" and r["trend"]["long_ema_used"] == "ema_50"
+    assert e200 == {"value": None, "status": "INSUFFICIENT_DATA", "required_candles": 200,
+                    "converged_candles": 661, "available_candles": 120}
+    e50 = r["indicators"]["ema_50"]
+    assert e50["status"] == "UNSTABLE" and e50["value"] is not None and e50["seed_weight"] > 0.01
+    assert r["indicators"]["rsi_14"]["status"] == "OK"  # 120 >= 78
+    assert r["trend"]["classification"] == "INSUFFICIENT_DATA"  # unstable EMA 50 is not used
+
+
+def test_unstable_ema200_falls_back_to_ema50_for_the_trend():
+    cs = candles_from_closes(trend_closes(300, 1.0))
+    r = analyze_series(build_series(cs, TF), now_after(cs))
+    assert r["indicators"]["ema_200"]["status"] == "UNSTABLE" and r["indicators"]["ema_50"]["status"] == "OK"
+    assert r["trend"]["classification"] == "BULLISH_TREND" and r["trend"]["long_ema_used"] == "ema_50"
 
 
 def test_full_history_all_indicators_ok_and_finite():
-    cs = candles_from_closes(trend_closes(300, 1.0))
+    cs = candles_from_closes(trend_closes(700, 1.0))
     r = analyze_series(build_series(cs, TF), now_after(cs))
     assert r["status"] == "OK"
     for name, item in r["indicators"].items():
@@ -112,10 +126,29 @@ def test_stale_and_fresh():
     assert stale["freshness"]["status"] == "STALE" and "STALE_DATA" in codes(stale)
 
 
-def test_candles_in_the_future_are_flagged():
+def test_candles_not_closed_at_analysis_time_are_excluded_even_if_flagged_final():
+    """Regression: a final-flagged candle closing after `now` (clock skew / bad row) was used as closed."""
     cs = candles_from_closes(flat_closes(60))
-    r = analyze_series(build_series(cs, TF), cs[-1].close_time - TF.delta * 3)
-    assert "CANDLES_IN_FUTURE" in codes(r)
+    now = cs[-1].close_time - TF.delta * 2.5  # last 3 candles not closed yet, last 2 not even open
+    s = build_series(cs, TF, now=now)
+    assert len(s) == 57 and s.unclosed_excluded == 3 and s.close_time[-1] <= now
+    assert {"UNCLOSED_CANDLES_EXCLUDED", "CANDLES_IN_FUTURE"} <= {w.code for w in s.warnings}
+    inc = build_series(cs, TF, now=now, include_provisional=True)
+    assert len(inc) == 60 and inc.provisional_count == 3  # only on explicit request, and flagged
+
+
+def test_daily_candle_still_open_is_not_used():
+    d = candles_from_closes(trend_closes(100, 1.0), Timeframe.D1)
+    now = d[-1].close_time - timedelta(hours=6)  # stored as final, 6 h before it really closes
+    r = analyze_series(build_series(d, Timeframe.D1, now=now), now)
+    assert r["candle_count"] == 99 and r["last_open_time"] == d[-2].open_time
+    assert "UNCLOSED_CANDLES_EXCLUDED" in codes(r)
+
+
+def test_direct_analyze_series_call_flags_an_unclosed_last_candle():
+    cs = candles_from_closes(flat_closes(60))
+    r = analyze_series(build_series(cs, TF), cs[-1].close_time - TF.delta * 0.5)
+    assert "UNCLOSED_LAST_CANDLE" in codes(r)
 
 
 def test_vwap_not_applicable_on_daily_and_partial_session_flag():
@@ -141,17 +174,30 @@ def store(engine, closes, tf, **kw):
     return cs
 
 
+def test_unclosed_candle_in_database_is_excluded(engine):
+    cs = store(engine, flat_closes(80), TF)
+    clock = lambda: cs[-1].close_time - TF.delta * 0.5  # noqa: E731 - last stored candle still open
+    r = AnalysisEngine(CandleRepository(engine), clock).analyze("okx", "SYN-USDT-SWAP", [TF])
+    tf = r["timeframes"]["1h"]
+    assert tf["candle_count"] == 79 and tf["data_quality"]["unclosed_excluded"] == 1
+
+
 def test_engine_reads_stored_candles_multi_timeframe(engine):
-    h1 = store(engine, trend_closes(300, 1.0), Timeframe.H1)
-    store(engine, trend_closes(60, 4.0), Timeframe.H4, start=h1[0].open_time)  # ends 60 h before the clock
+    h1 = store(engine, trend_closes(700, 1.0), Timeframe.H1)
+    end = h1[-1].open_time + Timeframe.H1.delta
+    store(engine, trend_closes(200, 4.0), Timeframe.H4, start=end - Timeframe.H4.delta * 200)  # ends with 1h
+    store(engine, trend_closes(200, -20.0, base=9000.0), Timeframe.D1, start=Timeframe.D1.floor(end - timedelta(days=500)))  # old
     clock = lambda: now_after(h1)  # noqa: E731
-    r = AnalysisEngine(CandleRepository(engine), clock).analyze("okx", "SYN-USDT-SWAP", [Timeframe.H1, Timeframe.H4, Timeframe.D1])
-    assert r["timeframes"]["1h"]["candle_count"] == 300 and r["timeframes"]["1h"]["status"] == "OK"
-    assert r["timeframes"]["1d"]["status"] == "NO_DATA"
-    assert r["timeframes_analyzed"] == ["1h", "4h"] and r["calculation_status"] == "PARTIAL"
-    assert r["multi_timeframe"]["agreement"] == "ALIGNED_BULLISH"
+    r = AnalysisEngine(CandleRepository(engine), clock).analyze("okx", "SYN-USDT-SWAP", [Timeframe.H1, Timeframe.H4, Timeframe.D1, Timeframe.M5])
+    assert r["timeframes"]["1h"]["candle_count"] == 700 and r["timeframes"]["1h"]["status"] == "OK"
+    assert r["timeframes"]["5m"]["status"] == "NO_DATA"
+    assert r["timeframes"]["1d"]["freshness"]["status"] == "STALE" and r["stale_timeframes"] == ["1d"]
+    assert r["timeframes"]["1d"]["trend"]["classification"] == "BEARISH_TREND"
+    mtf = r["multi_timeframe"]
+    # the stale bearish daily state is NOT compared with the current hourly/4h states
+    assert mtf["agreement"] == "ALIGNED_BULLISH" and mtf["excluded_reasons"]["1d"] == "STALE_DATA"
+    assert r["calculation_status"] == "PARTIAL"
     assert r["sources"] == ["synthetic_test_fixture"] and r["disclaimer"] == DISCLAIMER
-    assert r["timeframes"]["4h"]["freshness"]["status"] == "STALE"  # 4h series ends long before the clock
 
 
 def test_engine_respects_candle_limit_and_excludes_provisional(engine):
@@ -226,6 +272,11 @@ def test_api_default_timeframes_and_unknown_symbol(client):
     assert body["calculation_status"] == "INSUFFICIENT_DATA" and body["timeframes_analyzed"] == []
 
 
+def test_api_unknown_route_is_404(client):
+    c, _ = client
+    assert c.get("/analysis/okx").status_code == 404
+
+
 @pytest.mark.parametrize("path,params", [
     ("/analysis/kraken/BTC-USDT-SWAP", {}),
     ("/analysis/okx/BTC;DROP", {}),
@@ -237,7 +288,8 @@ def test_api_default_timeframes_and_unknown_symbol(client):
 ])
 def test_api_validation(client, path, params):
     c, _ = client
-    assert c.get(path, params=params).status_code in (404, 422)
+    # strictly 422: accepting 404 would also pass if the route were missing (false positive)
+    assert c.get(path, params=params).status_code == 422
 
 
 def test_api_without_database(client):

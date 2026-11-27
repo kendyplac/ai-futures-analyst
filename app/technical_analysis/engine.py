@@ -19,9 +19,8 @@ from app.technical_analysis.series import CandleSeries, DataWarning, build_serie
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CANDLES = 500
+DEFAULT_CANDLES = 1000  # enough for every indicator to converge (EMA 200 needs 661)
 MIN_CANDLES = 30  # below this nothing meaningful can be computed
-FULL_ANALYSIS_CANDLES = 200  # EMA 200 needs this many
 ADX_TRENDING = 20.0
 VOLATILITY_HIGH_PCTL, VOLATILITY_LOW_PCTL = 80.0, 20.0
 VOLATILITY_LOOKBACK = 100
@@ -40,13 +39,28 @@ def _clean(x: float | None) -> float | None:
 
 
 def _indicator(series: Sequence[float | None], name: str, available: int) -> dict[str, Any]:
+    """Latest value with an honest status.
+
+    INSUFFICIENT_DATA: still in warm-up (no value). UNDEFINED: mathematically undefined.
+    UNSTABLE: defined, but the start-up seed still weighs > 1% - the value depends on where the
+    window starts, so it must not be relied on (and is not used for classification). OK: converged.
+    """
     needed = ind.WARMUP[name] + 1
+    out = {"value": None, "required_candles": needed, "converged_candles": ind.converged_candles(name),
+           "available_candles": available}
     value = _clean(ind.last_defined(series))
     if available < needed:
-        return {"value": None, "status": "INSUFFICIENT_DATA", "required_candles": needed, "available_candles": available}
+        return {**out, "status": "INSUFFICIENT_DATA"}
     if value is None:
-        return {"value": None, "status": "UNDEFINED", "required_candles": needed, "available_candles": available}
-    return {"value": value, "status": "OK", "required_candles": needed, "available_candles": available}
+        return {**out, "status": "UNDEFINED"}
+    sw = ind.seed_weight(name, available)
+    status = "UNSTABLE" if sw is not None and sw > ind.CONVERGENCE_TOLERANCE else "OK"
+    return {**out, "value": value, "status": status, "seed_weight": sw}
+
+
+def _usable(item: dict[str, Any]) -> float | None:
+    """Value only if converged (OK); classifications never use warm-up or unstable values."""
+    return item["value"] if item.get("status") == "OK" else None
 
 
 def classify_trend(close: float, ema20: float | None, ema50: float | None, ema200: float | None,
@@ -120,7 +134,7 @@ class AnalysisEngine:
             try:
                 rows = self._repo.get_candles(exchange, symbol, tf, limit=candles,
                                               include_provisional=include_provisional)
-                series = build_series(rows, tf, include_provisional=include_provisional)
+                series = build_series(rows, tf, include_provisional=include_provisional, now=now)
                 sources |= series.sources
                 per_tf[tf.value] = analyze_series(series, now)
             except Exception as exc:  # noqa: BLE001 - report, never crash the whole response
@@ -145,6 +159,7 @@ class AnalysisEngine:
             "timeframes_requested": [tf.value for tf in timeframes],
             "timeframes_analyzed": [tf for tf, r in per_tf.items() if r["status"] in ("OK", "PARTIAL")],
             "candle_count_total": sum(r.get("candle_count", 0) for r in per_tf.values()),
+            "stale_timeframes": [tf for tf, r in per_tf.items() if (r.get("freshness") or {}).get("status") == "STALE"],
             "calculation_status": overall,
             "timeframes": per_tf,
             "multi_timeframe": compare_timeframes(per_tf),
@@ -172,6 +187,9 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
             "invalid_removed": series.invalid_removed,
             "zero_volume_candles": series.zero_volume,
             "provisional_included": series.provisional_count,
+            "unclosed_excluded": series.unclosed_excluded,
+            "misaligned_removed": series.misaligned_removed,
+            "excluded_before_last_gap": series.excluded_before_last_gap,
         },
     }
     if n == 0:
@@ -183,9 +201,10 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
     fresh = age <= max_age
     freshness = {"status": "FRESH" if fresh else "STALE", "age_seconds": round(max(age, 0.0), 1),
                  "max_age_seconds": max_age}
-    if age < -tf.seconds:
-        warnings.append(DataWarning("CANDLES_IN_FUTURE", "latest candle closes after the current time; "
-                                                         "check the server clock (UTC) and the stored data"))
+    if series.close_time[-1] > now and not series.provisional_count:
+        # Defensive: callers that bypass build_series(now=...) must not get an open candle as closed.
+        warnings.append(DataWarning("UNCLOSED_LAST_CANDLE", "the latest candle is not closed at analysis time; "
+                                                            "results include a still-changing candle"))
     if not fresh:
         warnings.append(DataWarning("STALE_DATA", f"latest candle closed {age / tf.seconds:.1f} bars ago "
                                                f"(limit {max_age // tf.seconds} bars); data is not current"))
@@ -193,9 +212,10 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
         warnings.append(DataWarning("INSUFFICIENT_DATA", f"{n} candles; at least {MIN_CANDLES} are needed for any analysis"))
         return {**base, "status": "INSUFFICIENT_DATA", "freshness": freshness,
                 "states": ["INSUFFICIENT_DATA"], "warnings": [w.as_dict() for w in warnings]}
-    if n < FULL_ANALYSIS_CANDLES:
-        warnings.append(DataWarning("PARTIAL_HISTORY", f"{n} candles; {FULL_ANALYSIS_CANDLES} are needed for EMA 200 "
-                                                    "and long-term context"))
+    full = ind.converged_candles("ema_200")
+    if n < full:
+        warnings.append(DataWarning("PARTIAL_HISTORY", f"{n} candles; {full} are needed for every indicator to "
+                                                    "converge (EMA 200); unconverged values are marked UNSTABLE"))
 
     o, h, lo, c, v, t = series.open, series.high, series.low, series.close, series.volume, series.open_time
     e20, e50, e200 = ind.ema(c, 20), ind.ema(c, 50), ind.ema(c, 200)
@@ -220,6 +240,7 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
         "macd_12_26_9": {
             **_indicator(m["histogram"], "macd", n),  # status/warm-up of the full set (line+signal+hist)
             "value": _clean(m["macd"][-1]) if n >= ind.WARMUP["macd"] + 1 else None,  # value = MACD line
+            "convention": "line from candle 26 (fast EMA seeded at 12); TA-Lib starts both at candle 34",
             "macd": _clean(m["macd"][-1]), "signal": _clean(m["signal"][-1]), "histogram": _clean(m["histogram"][-1]),
         },
         "atr_14": {**_indicator(a14, "atr_14", n),
@@ -257,11 +278,12 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
     pivots = st.find_pivots(h, lo, t)
     swings = st.swing_structure(pivots, tol)
     zone_info = st.zones(pivots[-60:], last, atr_now)
-    cons = st.consolidation(bb["bandwidth"], _clean(dmi["adx"][-1]))
+    cons = st.consolidation(bb["bandwidth"], _usable(indicators["adx_14"]) if "adx_14" in indicators else None)
     events = st.breakout_events(h, lo, c, t, rvol)
 
-    trend = classify_trend(last, _clean(e20[-1]), _clean(e50[-1]), _clean(e200[-1]), _clean(dmi["adx"][-1]),
-                           swings["structure"])
+    ok20, ok50, ok200 = (_usable(indicators[k]) for k in ("ema_20", "ema_50", "ema_200"))
+    adx_ok = _usable(indicators["adx_14"])
+    trend = classify_trend(last, ok20, ok50, ok200, adx_ok, swings["structure"])
     trend["strength"] = {
         "adx": _clean(dmi["adx"][-1]),
         "category": _adx_category(_clean(dmi["adx"][-1])),
@@ -272,7 +294,8 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
     }
 
     # ---- volatility
-    atr_pct_hist = [a / c[i] for i, a in enumerate(a14) if a is not None][-VOLATILITY_LOOKBACK:]
+    first_stable = ind.converged_candles("atr_14") - 1  # ignore ATR values still dominated by the seed
+    atr_pct_hist = [a / c[i] for i, a in enumerate(a14) if a is not None and i >= first_stable][-VOLATILITY_LOOKBACK:]
     vol_state, atr_pctl = "INSUFFICIENT_DATA", None
     if atr_now is not None and len(atr_pct_hist) >= 30:
         atr_pctl = ind.percentile_rank(atr_pct_hist, atr_now / last)
@@ -310,6 +333,11 @@ def analyze_series(series: CandleSeries, now: datetime) -> dict[str, Any]:
 
     statuses = [x.get("status") for x in indicators.values()]
     status = "OK" if all(s_ in ("OK", "NOT_APPLICABLE") for s_ in statuses) else "PARTIAL"
+    unstable = [k for k, x in indicators.items() if x.get("status") == "UNSTABLE"]
+    if unstable:
+        warnings.append(DataWarning("INDICATOR_NOT_CONVERGED",
+                                    f"{', '.join(unstable)} not converged (start-up seed > 1%); values are window-"
+                                    "dependent and excluded from classifications"))
     states = [s_ for s_ in (trend["classification"], vol_state, vol_state2)
               if s_ not in ("NORMAL_VOLATILITY", "NORMAL_VOLUME", "UNDEFINED")]
     if cons.get("detected"):

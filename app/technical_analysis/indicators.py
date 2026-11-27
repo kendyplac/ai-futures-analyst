@@ -341,3 +341,49 @@ WARMUP = {
     "obv": 0,
     "vwap_session": 0,
 }
+
+
+# --------------------------------------------------------------------- convergence
+#
+# EMA-type indicators (EMA, MACD, and Wilder's RSI/ATR/ADX) start from a seed (an SMA) and keep a
+# fraction (1 - alpha)^k of it k bars later. While that fraction is large the value depends on
+# WHERE the analysed window starts - two windows ending at the same candle give different values.
+# A value is treated as converged once the seed contributes at most CONVERGENCE_TOLERANCE.
+
+CONVERGENCE_TOLERANCE = 0.01
+
+
+def _ema_decay(n: int) -> float:
+    return 1.0 - 2.0 / (n + 1)
+
+
+def _wilder_decay(n: int) -> float:
+    return (n - 1) / n
+
+
+def seed_weight(name: str, available: int) -> float | None:
+    """Share of the initial seed still contained in the latest value (None if not computed yet)."""
+    def w(decay: float, seed_index: int) -> float | None:
+        bars = available - 1 - seed_index
+        return None if bars < 0 else decay ** bars
+
+    if name in ("ema_20", "ema_50", "ema_200"):
+        n = int(name.split("_")[1])
+        return w(_ema_decay(n), n - 1)
+    if name in ("rsi_14", "atr_14"):
+        return w(_wilder_decay(14), 14)
+    if name == "adx_14":  # DI smoothing seeded at 14, ADX smoothing seeded at 27
+        parts = [w(_wilder_decay(14), 14), w(_wilder_decay(14), 27)]
+        return None if None in parts else max(parts)  # type: ignore[type-var]
+    if name == "macd":  # slow EMA seeded at 25, signal EMA seeded at 33
+        parts = [w(_ema_decay(26), 25), w(_ema_decay(9), 33)]
+        return None if None in parts else max(parts)  # type: ignore[type-var]
+    return 0.0  # SMA / Bollinger / rolling / cumulative: no seed dependence beyond the warm-up
+
+
+def converged_candles(name: str) -> int:
+    """Smallest number of candles for which seed_weight(name) <= CONVERGENCE_TOLERANCE."""
+    n = WARMUP[name] + 1
+    while (sw := seed_weight(name, n)) is not None and sw > CONVERGENCE_TOLERANCE:
+        n += 1
+    return n

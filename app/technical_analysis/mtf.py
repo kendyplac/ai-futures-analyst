@@ -15,13 +15,20 @@ def compare_timeframes(per_tf: dict[str, dict[str, Any]]) -> dict[str, Any]:
     * agreement: ALIGNED_BULLISH / ALIGNED_BEARISH / ALIGNED_SIDEWAYS when every usable timeframe
       has the same classification; CONFLICTING when both bullish and bearish appear; MIXED otherwise
       (e.g. trend on some, sideways on others); INSUFFICIENT_DATA with fewer than two usable timeframes.
+      STALE timeframes and those without a trend classification are excluded (see excluded_reasons).
     * volatility: annualized realized volatility of the shortest vs the longest usable timeframe
       (ratio > 1.25 -> SHORT_TERM_ELEVATED, < 0.8 -> SHORT_TERM_SUBDUED, else SIMILAR).
     """
     order = sorted(per_tf, key=lambda tf: Timeframe(tf).seconds)
     trends = {tf: per_tf[tf].get("trend", {}).get("classification") for tf in order}
-    usable = {tf: c for tf, c in trends.items() if c in _DIRECTION}
-    excluded = [tf for tf in order if tf not in usable]
+    reasons: dict[str, str] = {}
+    for tf in order:
+        if trends[tf] not in _DIRECTION:
+            reasons[tf] = trends[tf] or per_tf[tf].get("status") or "NO_RESULT"
+        elif (per_tf[tf].get("freshness") or {}).get("status") == "STALE":
+            reasons[tf] = "STALE_DATA"  # an old state must not be compared with a current one
+    usable = {tf: c for tf, c in trends.items() if tf not in reasons}
+    excluded = list(reasons)
     dirs = set(usable.values())
     if len(usable) < 2:
         agreement = "INSUFFICIENT_DATA"
@@ -33,7 +40,7 @@ def compare_timeframes(per_tf: dict[str, dict[str, Any]]) -> dict[str, Any]:
     else:
         agreement = "MIXED"
 
-    vols = {tf: per_tf[tf].get("volatility", {}).get("realized_volatility_annualized") for tf in order}
+    vols = {tf: per_tf[tf].get("volatility", {}).get("realized_volatility_annualized") for tf in usable}
     vols = {tf: v for tf, v in vols.items() if v is not None}
     vol_cmp: dict[str, Any] = {"state": "INSUFFICIENT_DATA", "annualized_by_timeframe": vols}
     if len(vols) >= 2:
@@ -49,6 +56,7 @@ def compare_timeframes(per_tf: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "agreement": agreement,
         "timeframes_compared": list(usable),
         "timeframes_excluded": excluded,
+        "excluded_reasons": reasons,
         "volatility_comparison": vol_cmp,
         "note": NOTE,
     }

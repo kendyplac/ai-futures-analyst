@@ -95,7 +95,7 @@ def test_bullish_and_bearish_trend_classification():
     assert "BULLISH_TREND" in up["states"] and "BEARISH_TREND" in down["states"]
 
 
-def test_sideways_market_and_consolidation():
+def test_sideways_market_with_weak_adx():
     r = analyse(flat_closes(300))
     assert r["trend"]["classification"] == "SIDEWAYS"
     assert r["trend"]["strength"]["category"] == "WEAK_OR_ABSENT"

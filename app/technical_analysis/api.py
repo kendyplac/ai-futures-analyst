@@ -26,7 +26,7 @@ def analysis(
     exchange: Annotated[Literal["binance_usdm", "okx"], Path()],
     symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{2,40}$")],
     timeframes: Annotated[str, Query(description="Comma-separated: 1m,5m,15m,1h,4h,1d")] = DEFAULT_TIMEFRAMES,
-    candles: Annotated[int, Query(ge=30, le=1500, description="Candles per timeframe (most recent)")] = DEFAULT_CANDLES,
+    candles: Annotated[int, Query(ge=30, le=1500, description="Most recent closed candles per timeframe (1000 lets every indicator converge)")] = DEFAULT_CANDLES,
     include_provisional: bool = False,
     engine: Engine | None = Depends(get_engine),
 ) -> Any:
