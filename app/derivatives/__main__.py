@@ -505,7 +505,7 @@ def _liquidations_start(args: argparse.Namespace, settings: Any, repo: Derivativ
     print(_dump(report))
     if report.error is not None:
         return 1
-    return 0 if report.unsaved == 0 and not (report.stop_reason or "").startswith(("circuit_open", "database_error",
+    return 0 if report.unsaved == 0 and report.events_unsavable == 0 and not (report.stop_reason or "").startswith(("circuit_open", "database_error",
                                                                                      "subscription_rejected")) else 1
 
 

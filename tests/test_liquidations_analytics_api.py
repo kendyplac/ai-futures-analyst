@@ -253,3 +253,19 @@ def test_cli_start_reads_and_exit_codes(engine, monkeypatch, capsys):
     assert run_cli(["liquidations-start", "--duration", "10"], engine, monkeypatch, adapter=adapter, connect=failing) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["stop_reason"].startswith("circuit_open")
+
+
+def test_cli_exit_code_is_1_when_events_were_unsavable(engine, monkeypatch, capsys):
+    """M-1: a run that lost events must not report success."""
+    def ack_and_push(ws, message):
+        if message == "ping":
+            ws.push("pong")
+            return
+        ws.push(json.dumps({"event": "subscribe", "arg": ARG, "connId": "t"}))
+        ws.push(frame(("BTC-USDT-SWAP", det(datetime.now(UTC) - timedelta(seconds=3)))))
+
+    monkeypatch.setattr(DerivativesRepository, "save", lambda self, records: (_ for _ in ()).throw(ValueError("does not fit")))
+    rc = run_cli(["liquidations-start", "--duration", "0.5"], engine, monkeypatch,
+                 adapter=Adapter([contract("BTC-USDT-SWAP")]), connect=ScriptedConnect(on_send=ack_and_push))
+    rep = json.loads(capsys.readouterr().out)
+    assert rc == 1 and rep["events_unsavable"] == 1 and rep["unsaved"] == 0

@@ -449,3 +449,137 @@ def test_repository_redelivery_is_a_duplicate_only_for_liquidations(engine):
     assert {n: d.ignored_for_conflict for n, d in DATASETS.items()} == {
         "funding": frozenset(), "open_interest": frozenset(), "long_short": frozenset(),
         "liquidations": frozenset({"available_at"})}
+
+
+# ------------------------------------------------------------------ M-1: poison events, flusher, shutdown
+
+
+def _poison(t):
+    return det(t, sz="0.000000000000000001")  # 18 decimals: valid as sz, but size_coin (x ctVal 0.01) cannot fit
+
+
+def test_m1_poison_event_is_rejected_alone_and_the_flusher_survives(engine):
+    """size_coin = sz x ctVal is validated BEFORE buffering: the bad event is rejected on its own, the valid
+    one in the same frame is stored, and later events keep being stored (the flusher is alive)."""
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=0.05)
+        task = await started(c, connect)
+        t = datetime.now(UTC) - timedelta(seconds=3)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", _poison(t), det(t, sz="3"))))
+        await eventually(lambda: c.report.inserted == 1)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", det(t + timedelta(milliseconds=5), sz="4"))))
+        await eventually(lambda: c.report.inserted == 2)  # stored while running: not only at shutdown
+        c.request_stop()
+        return await task
+
+    report = run(go())
+    assert stored(engine) == 2 and report.unsaved == 0 and report.events_unsavable == 0 and report.error is None
+    assert report.events_received == 3 and report.events_buffered == 2
+    assert [k for k in report.events_rejected if k.startswith("invalid: size_coin")]
+    with pytest.raises(ValueError, match="size_coin"):
+        liquidation_record(LiquidationEvent("okx", "SWAP", "BTC-USDT-SWAP", "sell", "long", "long",
+                                            Decimal("0.000000000000000001"), Decimal(1), None, None,
+                                            datetime(2026, 11, 28, tzinfo=UTC), "s"),
+                           datetime(2026, 11, 28, tzinfo=UTC), contract("BTC-USDT-SWAP"))
+
+
+def test_m1_unsavable_record_is_isolated_valid_ones_are_stored(engine, monkeypatch):
+    """Defence in depth: if the repository still rejects a batch for a data reason (a non-database
+    exception), the records are saved one by one: valid ones stored, the bad one counted as unsavable."""
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=30)
+        real = c._repo.save
+
+        def picky(records):
+            if any(r.size.value == 7 for r in records):
+                raise ValueError("liquidations.size_coin: does not fit")  # what the repository does
+            return real(records)
+
+        monkeypatch.setattr(c._repo, "save", picky)
+        task = await started(c, connect)
+        t = datetime.now(UTC) - timedelta(seconds=3)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", det(t, sz="1"), det(t, sz="7"), det(t, sz="2"))))
+        await eventually(lambda: c.report.events_buffered == 3)
+        await c._flush_once()  # the periodic flush, called directly
+        assert [r.size_contracts for r in q(engine, "BTC-USDT-SWAP")] == [Decimal(1), Decimal(2)]
+        assert c.report.events_unsavable == 1 and c._buffer == []
+        c.request_stop()
+        return await task
+
+    report = run(go())
+    assert report.inserted == 2 and report.events_unsavable == 1 and report.unsaved == 0
+    assert report.events_rejected == {"unsavable: ValueError": 1} and report.error is None
+
+
+def test_m1_flusher_crash_is_detected_and_stops_the_run_with_a_reason(engine, monkeypatch):
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=0.05)
+
+        async def boom():
+            raise RuntimeError("flusher bug")
+
+        monkeypatch.setattr(c, "_flush_once", boom)
+        task = asyncio.ensure_future(c.run())
+        return await asyncio.wait_for(task, 5)  # the run ends by itself: no silent zombie
+
+    report = run(go())
+    assert report.stop_reason == "flusher_failed(RuntimeError)" and "flusher crashed" in report.error
+
+
+def test_m1_non_database_error_on_coverage_write_is_counted_not_fatal(engine, monkeypatch):
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=0.05, s=settings(derivatives_max_consecutive_failures=3))
+        monkeypatch.setattr(c._repo, "save_coverage", lambda iv: (_ for _ in ()).throw(RuntimeError("x")))
+        task = await started(c, connect)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", det(datetime.now(UTC) - timedelta(seconds=3)))))
+        return await asyncio.wait_for(task, 5)
+
+    report = run(go())
+    assert report.stop_reason == "database_error(RuntimeError)" and report.database_errors >= 3
+    assert stored(engine) == 1  # events were still written; the loss of coverage rows is reported
+
+
+def test_m1_shutdown_with_unsavable_events_terminates_and_accounts_for_them(engine, monkeypatch):
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=30, batch_max=2, buffer_max=10)
+        calls = []
+
+        def always_bad(records):
+            calls.append(len(records))
+            raise ValueError("does not fit")
+
+        monkeypatch.setattr(c._repo, "save", always_bad)
+        task = await started(c, connect)
+        t = datetime.now(UTC) - timedelta(seconds=3)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", *[det(t + timedelta(milliseconds=i)) for i in range(5)])))
+        await eventually(lambda: c.report.events_buffered == 5)
+        c.request_stop()
+        return await asyncio.wait_for(task, 5), calls
+
+    report, calls = run(go())
+    assert report.events_unsavable == 5 and report.unsaved == 0 and stored(engine) == 0
+    assert len(calls) <= 3 * 3 + 5 and report.events_rejected == {"unsavable: ValueError": 5}  # bounded, no endless retries
+
+
+def test_m1_shutdown_drain_failure_is_reported_not_raised(engine, monkeypatch):
+    async def go():
+        connect = ScriptedConnect()
+        c = make(engine, connect, flush_seconds=30)
+        task = await started(c, connect)
+        connect.sockets[0].push(frame(("BTC-USDT-SWAP", det(datetime.now(UTC) - timedelta(seconds=3)))))
+        await eventually(lambda: c.report.events_buffered == 1)
+
+        async def boom():
+            raise RuntimeError("late failure")
+
+        monkeypatch.setattr(c, "_flush_once", boom)
+        c.request_stop()
+        return await asyncio.wait_for(task, 5)
+
+    report = run(go())
+    assert report.unsaved == 1 and "final flush failed (RuntimeError)" in report.error  # the loss is visible

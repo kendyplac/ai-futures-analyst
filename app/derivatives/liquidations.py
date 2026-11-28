@@ -32,7 +32,7 @@ import asyncio
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -42,10 +42,10 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.database.models import DerivativeLiquidation
-from app.database.types import fit_decimal
+from app.database.types import ExactDecimal, fit_decimal
 from app.derivatives.collecting import check_enabled, eligible_usdt_perpetual
 from app.derivatives.models import CoverageInterval, LiquidationRecord, Timing, TimingError
-from app.derivatives.repository import DerivativesRepository
+from app.derivatives.repository import DerivativesRepository, SaveResult
 from app.derivatives.units import ContractSize, UnitError, contracts, price
 from app.market_data.cancellation import CancelToken
 from app.market_data.models import ContractInfo, LiquidationEvent
@@ -81,6 +81,7 @@ class LiquidationRunReport:
     skipped_instruments: dict[str, int] = field(default_factory=dict)  # not eligible / not selected -> count
     late_events: int = 0  # delivered more than LATE_AFTER after their ts
     dropped_buffer_full: int = 0
+    events_unsavable: int = 0  # buffered, but the repository rejected them even on their own (never stored)
     inserted: int = 0
     duplicates: int = 0
     conflicts: int = 0
@@ -177,7 +178,7 @@ class LiquidationCollector:
         flusher = asyncio.ensure_future(self._flush_loop())
         watcher = asyncio.ensure_future(self._watch(duration, token))
         try:
-            await asyncio.wait({conn, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({conn, watcher, flusher}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             self.request_stop(report.stop_reason or "stopped")
             for task in (watcher, flusher):
@@ -249,7 +250,7 @@ class LiquidationCollector:
             return
         try:
             record = liquidation_record(event, received, info)
-        except (TimingError, UnitError, ValueError, TypeError) as exc:
+        except (TimingError, UnitError, ValueError, TypeError, ArithmeticError) as exc:
             reason = f"invalid: {str(exc)[:80]}"
             report.events_rejected[reason] = report.events_rejected.get(reason, 0) + 1
             return
@@ -296,20 +297,34 @@ class LiquidationCollector:
         await self._write(lambda: self._repo.save_coverage(closed), "coverage")
 
     async def _flush_loop(self) -> None:
-        while True:
-            await asyncio.sleep(self._flush_seconds)
-            await self._flush_once()
+        """Periodic flush. A crash here must never be silent: it stops the run with a clear reason (the
+        drain on stop then still tries to save what is buffered)."""
+        try:
+            while True:
+                await asyncio.sleep(self._flush_seconds)
+                await self._flush_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported, then the run stops
+            logger.error("liquidation flusher crashed (%s)", type(exc).__name__)
+            if self.report is not None and self.report.error is None:
+                self.report.error = f"flusher crashed ({type(exc).__name__}); stopping"
+            self.request_stop(f"flusher_failed({type(exc).__name__})")
 
     async def _flush_once(self) -> None:
         report = self.report
         batch = self._buffer[: self._batch_max]
         if batch:
-            result = await self._write(lambda: self._repo.save(batch), "events")
-            if result is not None:
+            outcome = await self._write(lambda: self._save_isolating(batch), "events")
+            if outcome is not None:
+                result, bad = outcome
                 del self._buffer[: len(batch)]
                 report.inserted += result.inserted
                 report.duplicates += result.skipped_duplicates
                 report.conflicts += result.conflicts
+                for name in bad:  # these events can never be stored: counted, not retried forever
+                    report.events_unsavable += 1
+                    report.events_rejected[f"unsavable: {name}"] = report.events_rejected.get(f"unsavable: {name}", 0) + 1
         if self._overflowed and len(self._buffer) < self._buffer_max // 2 and not self._stop.is_set() and self._subscribed:
             self._overflowed = False  # memory available again: a new interval starts with the next frame
             now = self._clock()
@@ -319,12 +334,46 @@ class LiquidationCollector:
         if iv is not None:
             await self._write(lambda: self._repo.save_coverage(iv), "coverage")
 
+    def _save_isolating(self, batch: list[LiquidationRecord]) -> tuple[SaveResult, list[str]]:
+        """Runs in the worker thread. One atomic save of the batch; if the repository rejects it for a
+        data reason (anything but a database error), the records are saved one by one so the valid ones
+        are stored and only the unsavable ones are dropped (their exception type names are returned).
+        Database errors propagate unchanged: nothing was written and the batch is retried."""
+        try:
+            return self._repo.save(batch), []
+        except SQLAlchemyError:
+            raise
+        except Exception:  # noqa: BLE001 - some record in the batch is bad: isolate it
+            pass
+        totals = {f.name: 0 for f in fields(SaveResult)}
+        bad: list[str] = []
+        for record in batch:
+            try:
+                one = self._repo.save([record])
+            except SQLAlchemyError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                bad.append(type(exc).__name__)
+                continue
+            for name in totals:
+                totals[name] += getattr(one, name)
+        return SaveResult(**totals), bad
+
     async def _drain(self) -> None:
-        """Final flush on stop: write everything received (bounded retries on database errors)."""
+        """Final flush on stop: write everything received. Bounded: it gives up after a few rounds without
+        progress, and nothing raised here can abort the shutdown; what is left is reported as ``unsaved``."""
         for _ in range(max(1, self._s.derivatives_max_consecutive_failures)):
             while self._buffer:
                 before = len(self._buffer)
-                await self._flush_once()
+                try:
+                    await self._flush_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - shutdown must finish and report
+                    logger.error("liquidation drain failed (%s)", type(exc).__name__)
+                    if self.report.error is None:
+                        self.report.error = f"final flush failed ({type(exc).__name__}); events left unsaved"
+                    return
                 if len(self._buffer) == before:
                     break
             if not self._buffer:
@@ -336,7 +385,7 @@ class LiquidationCollector:
         async with self._db_lock:
             try:
                 result = await asyncio.to_thread(fn)
-            except SQLAlchemyError as exc:
+            except Exception as exc:  # noqa: BLE001 - database errors; anything unexpected is counted the same way
                 self._db_failures[kind] = self._db_failures.get(kind, 0) + 1
                 self.report.database_errors += 1
                 logger.warning("liquidation storage failed (%s, %s)", kind, type(exc).__name__)
@@ -370,10 +419,20 @@ def liquidation_record(event: LiquidationEvent, received_at: datetime, info: Con
     except UnitError:
         size = None
     timing = Timing(event_time=event.ts, available_at=max(event.ts, received_at), received_at=received_at)
-    return LiquidationRecord(
+    record = LiquidationRecord(
         event.exchange, event.symbol, event.source, timing, liquidated_side=event.liquidated_side,
         size=contracts(event.size), bankruptcy_price=price(event.bankruptcy_price, info.quote_asset, info.base_asset),
         contract_size=size, pos_side=event.pos_side, order_side=event.side, bankruptcy_loss=event.bankruptcy_loss)
+    # Validate EVERY stored number now, including the derived size_coin / contract_value: the repository
+    # rejects a whole batch if one value does not fit exactly, so a bad event must not reach the buffer.
+    row = record.to_row()
+    for column in _COLS:
+        if isinstance(column.type, ExactDecimal) and row.get(column.name) is not None:
+            try:
+                fit_decimal(row[column.name], column.type.precision, column.type.scale)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{column.name}: {exc}") from None
+    return record
 
 
 # ------------------------------------------------------------------ read side (API / CLI)
