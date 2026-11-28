@@ -88,7 +88,7 @@ def universe(refresh: bool = False, scanner: ScannerService | None = Depends(get
     if scanner is None:
         return _no_db()
     try:
-        snap = scanner.universe.get(refresh=refresh)
+        snap = scanner.universe.get(refresh=refresh, throttle=True)  # every API-triggered fetch is throttled
     except RefreshCooldownError as exc:
         return _cooldown("universe_refresh_cooldown", str(exc), exc.retry_after)
     except ExchangeError as exc:
@@ -166,8 +166,8 @@ async def run(body: RunRequest | None = None, scanner: ScannerService | None = D
     if body.refresh_universe:
         wait = scanner.universe.refresh_retry_after()
         if wait > 0:
-            return _cooldown("universe_refresh_cooldown", f"instrument list was fetched recently; retry after {wait:.0f}s",
-                             wait)
+            return _cooldown("universe_refresh_cooldown",
+                             f"instrument list was requested recently; retry after {wait:.0f}s", wait)
     try:
         run_id = await scanner.start(params, refresh_universe=body.refresh_universe)
     except ScanBusyError as exc:

@@ -76,19 +76,29 @@ def validate_contract(exchange: str, contract: Any) -> str | None:
 
 
 class RefreshCooldownError(Exception):
-    """A forced refresh was requested too soon after the previous exchange request."""
+    """An exchange fetch was requested too soon after the previous attempt (successful or not)."""
 
-    def __init__(self, retry_after: float) -> None:
-        super().__init__(f"instrument list was fetched recently; retry after {retry_after:.0f}s")
+    def __init__(self, retry_after: float, last_error: str | None = None) -> None:
+        what = f"the last attempt failed ({last_error})" if last_error else "it was fetched recently"
+        super().__init__(f"instrument list not requested again: {what}; retry after {retry_after:.0f}s")
         self.retry_after = retry_after
+        self.last_error = last_error
 
 
 class UniverseService:
     """Caches the eligible universe for ``ttl_seconds``; thread-safe; one refresh at a time.
 
-    A forced refresh (``refresh=True``) is allowed at most once per ``refresh_cooldown_seconds``
-    (measured from the previous exchange fetch), so an unauthenticated caller cannot turn the
-    endpoint into a stream of exchange requests.
+    The cooldown (``refresh_cooldown_seconds``) is measured from the previous exchange ATTEMPT,
+    whether it succeeded or failed, so an unauthenticated caller cannot turn the endpoint into a
+    stream of exchange requests - not even while the exchange is failing. Calls are serialised by
+    the lock, so parallel callers cannot slip past the cooldown. A failed attempt never discards
+    the previous valid snapshot.
+
+    * ``refresh=True`` inside the cooldown -> RefreshCooldownError.
+    * ``throttle=True`` (API callers): a fetch needed because the cache is missing or expired is
+      also subject to the cooldown; an expired snapshot is then returned (its ``fetched_at`` shows
+      its age), and with no snapshot at all RefreshCooldownError is raised.
+    * Default (scans): a missing/expired cache is fetched; scans have their own cooldown/interval.
     """
 
     def __init__(self, adapter: ExchangeAdapter, ttl_seconds: float, *,
@@ -103,6 +113,8 @@ class UniverseService:
         self._lock = threading.Lock()
         self._cached: UniverseSnapshot | None = None
         self._cached_at = 0.0
+        self._last_attempt: float | None = None  # monotonic time of the last exchange attempt
+        self._last_error: str | None = None  # failure category of that attempt, if it failed
 
     def refresh_retry_after(self) -> float:
         """Seconds until a forced refresh is allowed again (0 = allowed now)."""
@@ -110,21 +122,29 @@ class UniverseService:
             return self._retry_after_locked()
 
     def _retry_after_locked(self) -> float:
-        if self._cached is None or self._refresh_cooldown <= 0:
+        if self._last_attempt is None or self._refresh_cooldown <= 0:
             return 0.0
-        return max(0.0, self._refresh_cooldown - (self._monotonic() - self._cached_at))
+        return max(0.0, self._refresh_cooldown - (self._monotonic() - self._last_attempt))
 
-    def get(self, *, refresh: bool = False) -> UniverseSnapshot:
-        """Cached snapshot; ``refresh=True`` forces a fetch or raises RefreshCooldownError."""
+    def get(self, *, refresh: bool = False, throttle: bool = False) -> UniverseSnapshot:
+        """Cached snapshot; fetches when forced (``refresh``) or when the cache is missing/expired."""
         with self._lock:
             fresh = self._cached is not None and self._monotonic() - self._cached_at < self._ttl
             if fresh and not refresh:
                 return self._cached  # type: ignore[return-value]
-            if refresh:
+            if refresh or throttle:
                 wait = self._retry_after_locked()
                 if wait > 0:
-                    raise RefreshCooldownError(wait)
-            snap = self._discover()
+                    if not refresh and self._cached is not None:
+                        return self._cached  # expired but valid; no exchange request during the cooldown
+                    raise RefreshCooldownError(wait, self._last_error)
+            self._last_attempt = self._monotonic()  # recorded BEFORE the request: failures count too
+            try:
+                snap = self._discover()
+            except ExchangeError as exc:
+                self._last_error = exc.category.value
+                raise  # the previous snapshot (if any) is kept untouched
+            self._last_error = None
             self._cached, self._cached_at = snap, self._monotonic()
             return snap
 

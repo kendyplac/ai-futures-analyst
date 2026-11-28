@@ -4,6 +4,7 @@ The score orders instruments by how pronounced their DESCRIPTIVE conditions are.
 probability of success, NOT a prediction accuracy and NOT a profitability measure.
 
 score = 100 * sum(weight_i * component_i) / sum(weight_i) * quality_factor
+(computed with normalised weight shares, so weight magnitudes cannot overflow)
 with every component in [0, 1] and quality_factor in (0, 1] (data problems can only lower it).
 """
 
@@ -60,7 +61,11 @@ def _clamp(x: float) -> float:
 
 
 def validate_weights(weights: Any) -> dict[str, float]:
-    """Every component weight present, finite, >= 0, and not all zero; ValueError otherwise."""
+    """Every component weight present, finite, >= 0, and not all zero; ValueError otherwise.
+
+    Also used by the settings validator, so any weights the configuration accepts can be scored.
+    Their magnitude does not matter (only proportions do): see normalised_weights.
+    """
     if not isinstance(weights, dict):
         raise ValueError("weights must be a mapping of component -> weight")
     unknown = set(weights) - set(COMPONENTS)
@@ -73,14 +78,28 @@ def validate_weights(weights: Any) -> dict[str, float]:
         if w is None or w < 0:
             raise ValueError(f"weight {k} must be a finite number >= 0")
         out[k] = w
-    if sum(out.values()) <= 0:
+    if max(out.values()) <= 0:
         raise ValueError("weights must not all be zero")
     return out
+
+
+def normalised_weights(weights: dict[str, float]) -> dict[str, float]:
+    """Validated weights as shares that sum to 1.
+
+    Each weight is first divided by the largest one (so every value is in [0, 1]) and only then
+    summed: no intermediate value can overflow, even for weights near the float maximum (1e308).
+    """
+    w = validate_weights(weights)
+    top = max(w.values())
+    scaled = {k: v / top for k, v in w.items()}  # in [0, 1]; the largest is exactly 1
+    total = sum(scaled.values())  # in [1, len(COMPONENTS)]
+    return {k: v / total for k, v in scaled.items()}
 
 
 def score_instrument(primary: dict[str, Any], mtf: dict[str, Any], conditions: list[dict[str, Any]],
                      weights: dict[str, float], other_timeframes: dict[str, dict[str, Any]]) -> dict[str, Any]:
     weights = validate_weights(weights)
+    shares = normalised_weights(weights)  # overflow-free: only the proportions of the weights matter
     trend = primary.get("trend") or {}
     cls = trend.get("classification")
     directional = cls in ("BULLISH_TREND", "BEARISH_TREND")
@@ -142,13 +161,12 @@ def score_instrument(primary: dict[str, Any], mtf: dict[str, Any], conditions: l
         else:
             comp["structure"] = (0.0, "no breakout, consolidation or nearby zone")
 
-    total_w = sum(weights.values())
     components = {}
     raw = 0.0
     for k in COMPONENTS:
         value, why = comp[k]
         value = _clamp(value)  # every component is in [0, 1], whatever produced it
-        points = 100 * weights[k] * value / total_w
+        points = 100 * shares[k] * value  # shares sum to 1 -> raw in [0, 100]
         raw += points  # summed unrounded: the total stays within [0, 100]
         components[k] = {"value": round(value, 6), "weight": weights[k], "points": round(points, 4),
                          "explanation": why}

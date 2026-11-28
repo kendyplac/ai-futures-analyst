@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     scanner_scan_timeout_seconds: float = 1800.0
     scanner_fill_max_consecutive_failures: int = 3  # circuit breaker: stop REST fills after N failures in a row
     scanner_lock_check_seconds: float = 5.0  # how often a running scan verifies its PostgreSQL advisory lock
+    scanner_lock_check_timeout_seconds: float = 5.0  # a check without an answer within this counts as lost
     scanner_universe_refresh_cooldown_seconds: int = 300  # min. time between forced instrument-list refreshes
     scanner_keep_runs: int = 50  # stored scan runs; older RUN records (not market data) are pruned
     scanner_weights: dict[str, float] = dict(DEFAULT_SCANNER_WEIGHTS)  # partial overrides merge with defaults
@@ -273,8 +274,12 @@ class Settings(BaseSettings):
         if bad:
             raise ValueError(f"unknown score components {bad}; allowed: {list(COMPONENTS)}")
         merged = {**DEFAULT_SCANNER_WEIGHTS, **value}
-        if any(not math.isfinite(w) or w < 0 for w in merged.values()) or sum(merged.values()) <= 0:
-            raise ValueError("scanner weights must be finite, >= 0 and not all zero")
+        if any(isinstance(w, bool) or not math.isfinite(w) or w < 0 for w in merged.values()) \
+                or max(merged.values()) <= 0:
+            raise ValueError("scanner weights must be finite numbers >= 0 and not all zero")
+        from app.scanner.ranking import normalised_weights
+
+        normalised_weights(merged)  # the exact computation used for scoring must succeed (no overflow)
         return merged
 
     @model_validator(mode="after")
@@ -306,6 +311,7 @@ class Settings(BaseSettings):
             (1 <= self.scanner_keep_runs <= 10000, "scanner_keep_runs must be 1..10000"),
             (1 <= self.scanner_fill_max_consecutive_failures <= 100, "scanner_fill_max_consecutive_failures must be 1..100"),
             (0.1 <= self.scanner_lock_check_seconds <= 300, "scanner_lock_check_seconds must be 0.1..300"),
+            (0.1 <= self.scanner_lock_check_timeout_seconds <= 60, "scanner_lock_check_timeout_seconds must be 0.1..60"),
             (0 <= self.scanner_universe_refresh_cooldown_seconds <= 86400,
              "scanner_universe_refresh_cooldown_seconds must be 0..86400"),
         ]

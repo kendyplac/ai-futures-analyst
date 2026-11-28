@@ -137,7 +137,11 @@ future ×0.8, duplicates ×0.95; removed open candle, undefined RSI/VWAP ×1.0) 
 warning codes get ×0.9 (`UNRECOGNISED_WARNING:<code>`), so a new warning can never leave a score
 unchanged by accident. Every result returns each component's value, weight, points and
 explanation, the factor and its reasons. Weights: `AFA_SCANNER_WEIGHTS` (JSON, partial overrides
-merge with the defaults).
+merge with the defaults). Only the proportions of the weights matter: they are normalised to
+shares that sum to 1 (each weight is divided by the largest one before summing), so any finite
+weights - even near the float maximum, 1e308 - score without overflow. Invalid weights (NaN,
+infinite, negative, all zero, unknown component) are rejected when the settings are loaded,
+with a clear message, never during a scan.
 
 Guards: every component is clamped to 0..1; NaN, ±infinity or non-numeric inputs are treated as
 missing (component 0, never 1) and add `INVALID_INPUT:<field>` ×0.8; a negative zone distance
@@ -173,14 +177,28 @@ evaluated these scores (that is a later stage).
   in-process busy flag are released only after every thread of the scan has ended, so a new scan
   never overlaps an old one. A running scan checks its lock every `AFA_SCANNER_LOCK_CHECK_SECONDS`
   (5 s); if the lock connection is lost the scan stops immediately, makes no further REST fills
-  and is stored as failed. Honest limit: between the loss and its detection (at most one check
+  and is stored as failed. Each check is bounded (`AFA_SCANNER_LOCK_CHECK_TIMEOUT_SECONDS`, 5 s,
+  measured on the client; no server or TCP settings are changed): a check that does not answer
+  in time counts as a lost lock, and its connection is abandoned - closed in the background once
+  the probe returns, never reused. The next scan opens a fresh connection; if the old session is
+  in fact still alive and holding the lock, PostgreSQL refuses the new lock (409) until it ends. Honest limit: between the loss and its detection (at most one check
   interval) another process may already have started a scan; the check shortens that window, it
   cannot close it.
-* Manual runs have a cooldown (`AFA_SCANNER_MIN_RUN_INTERVAL_SECONDS`, 60 s); forced universe
-  refreshes have their own (`AFA_SCANNER_UNIVERSE_REFRESH_COOLDOWN_SECONDS`, 300 s, counted from
-  the last exchange fetch). Only the latest `AFA_SCANNER_KEEP_RUNS` scan runs are kept (scan
+* Manual runs have a cooldown (`AFA_SCANNER_MIN_RUN_INTERVAL_SECONDS`, 60 s). Universe fetches
+  triggered through the API (`?refresh=true`, or a missing/expired cache) have their own
+  (`AFA_SCANNER_UNIVERSE_REFRESH_COOLDOWN_SECONDS`, 300 s) counted from the last exchange
+  **attempt, successful or failed**, so a failing exchange is not hammered either. Inside the
+  cooldown a forced refresh is 429; an expired snapshot is served as is (see `fetched_at`); with
+  no snapshot at all the answer is 429. Calls are serialised, so parallel requests cannot bypass
+  it, and a failed attempt never discards the previous valid snapshot. Only the latest `AFA_SCANNER_KEEP_RUNS` scan runs are kept (scan
   records only - market data is never deleted). Rows left in `running` by a crashed process are
   marked `failed` (`interrupted: ...`) when the next scan of that exchange takes the lock.
+* A scan task cancelled before it even started releases its guards through a task callback
+  (run stored as `failed`, "cancelled before the scan started"); once started, its own cleanup
+  does it - exactly one of the two paths runs. `ScannerService.wait()` never cancels the scan
+  (the task is shielded); the application's periodic loop uses `wait(stop_on_cancel=True)`, which
+  on shutdown stops the scan cooperatively and returns only after its threads have ended and its
+  guards are released.
 
 Measured live (OKX, 3 timeframes): 10 instruments with fresh data - 2 requests, 1.2 s; 50
 instruments with 120 series filled - 242 requests in 61 s (~4 requests/s), 0 rate-limit responses,
@@ -244,13 +262,14 @@ CLI: `python -m app.scanner universe [--refresh]`, `python -m app.scanner run [-
 | `ALLOWED_CONDITIONS` | empty (all) | keep only instruments with one of these |
 | `INCLUDE_SYMBOLS` / `EXCLUDE_SYMBOLS` | empty | explicit lists (≤ 500, exchange symbol format) |
 | `UNIVERSE_TTL_SECONDS` | 3600 | instrument list refresh |
-| `UNIVERSE_REFRESH_COOLDOWN_SECONDS` | 300 | minimum time between forced refreshes (0..86400) |
+| `UNIVERSE_REFRESH_COOLDOWN_SECONDS` | 300 | minimum time between API-triggered exchange attempts, successful or not (0..86400) |
 | `FILL_MISSING` / `MAX_FILL_SERIES` / `FILL_CANDLES` | true / 60 / 300 | REST fill policy |
 | `FILL_MAX_CONSECUTIVE_FAILURES` | 3 | circuit breaker: failed fills in a row before filling stops (1..100) |
 | `INSTRUMENT_TIMEOUT_SECONDS` / `SCAN_TIMEOUT_SECONDS` | 120 / 1800 | timeouts |
 | `LOCK_CHECK_SECONDS` | 5 | advisory-lock check interval while scanning (0.1..300) |
+| `LOCK_CHECK_TIMEOUT_SECONDS` | 5 | a lock check without an answer within this counts as lost (0.1..60) |
 | `KEEP_RUNS` | 50 | stored scan runs |
-| `WEIGHTS` | see ranking | JSON, partial overrides allowed |
+| `WEIGHTS` | see ranking | JSON, partial overrides allowed; finite, >= 0, not all zero; only proportions matter |
 
 No filter silently removes instruments: every exclusion is listed with its reason, and the
 liquidity/volatility/condition filters are off by default.
@@ -263,7 +282,9 @@ liquidity/volatility/condition filters are off by default.
 * A thread blocked inside one HTTP request (or a slow database call) cannot be interrupted; it
   ends within the request timeout. Until then its worker slot stays occupied and the scan (and its
   lock) waits for it - by design, so that no thread outlives its scan.
-* Lost-lock detection is periodic (see above), not instantaneous.
+* Lost-lock detection is periodic and each check bounded (see above), not instantaneous. A slow
+  but healthy database answering later than the check timeout also counts as a lost lock (the
+  scan stops; the next one waits until the old session is gone).
 * Several API workers (uvicorn `--workers N`): the advisory lock prevents parallel scans, but the
   manual-run cooldown, `POST /scanner/cancel` and the periodic loop are per process (cancel works
   only in the worker that runs the scan); progress of a scan in another worker is visible only

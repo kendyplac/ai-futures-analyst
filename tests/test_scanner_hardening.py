@@ -260,7 +260,7 @@ class LosingLock:
     def try_acquire(self):
         return self.real.try_acquire()
 
-    def still_held(self):
+    def check(self, timeout):
         self.checks += 1
         return False
 

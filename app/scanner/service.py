@@ -304,6 +304,7 @@ class _ScanContext:
     executor: ThreadPoolExecutor
     budget: _Budget
     stats: dict[str, Any] = field(default_factory=dict)
+    started: bool = False  # set by the first statement of _run_guarded (before any await)
 
 
 class ScannerService:
@@ -326,6 +327,7 @@ class ScannerService:
         self._ctx: _ScanContext | None = None
         self._last_manual_start = -1e18
         self._task: asyncio.Task | None = None
+        self._release_thread: threading.Thread | None = None  # releases guards of a never-started scan
         self._http = _HttpCounter(adapter)
         self.state = ScanState()
 
@@ -394,6 +396,9 @@ class ScannerService:
             except BaseException:
                 coro.close()  # never started: no "coroutine was never awaited"
                 raise
+            # If the task is cancelled before its first step, its body (and its finally) never runs:
+            # this callback then releases the guards. Exactly one of the two paths does the cleanup.
+            self._task.add_done_callback(lambda task, c=ctx: self._on_task_done(c, task))
         except BaseException as exc:
             await self._abort_start(exc, locked=locked, run_id=run_id, ctx=ctx)
             raise
@@ -431,9 +436,62 @@ class ScannerService:
         run = await asyncio.to_thread(self.runs.get, run_id)
         return {"run_id": run_id, "status": run.status, "summary": run.summary, "error": run.error}
 
-    async def wait(self) -> None:
-        if self._task is not None:
-            await asyncio.gather(self._task, return_exceptions=True)
+    def _on_task_done(self, ctx: _ScanContext, task: asyncio.Task) -> None:
+        if ctx.started:
+            return  # _run_guarded ran: its own finally did (or does) the cleanup
+        logger.warning("Scan %s was cancelled before it started; releasing the scan guards", ctx.run_id)
+        # No analysis thread can exist (nothing was ever submitted to the executor). The release
+        # involves blocking database calls, so it runs in a short thread instead of the event loop.
+        self._release_thread = threading.Thread(target=self._release_unstarted, args=(ctx,),
+                                                name=f"afa-scan-{ctx.run_id}-release")
+        self._release_thread.start()
+
+    def _release_unstarted(self, ctx: _ScanContext) -> None:
+        try:
+            try:
+                self.runs.update(ctx.run_id, status="failed", finished_at=self._clock(),
+                                 error="cancelled before the scan started")
+            except Exception:  # noqa: BLE001 - the guards are released regardless
+                logger.exception("Could not mark scan run %s as failed", ctx.run_id)
+            ctx.executor.shutdown(wait=True, cancel_futures=True)  # empty: returns immediately
+            if self._ctx is ctx:
+                self._ctx = None
+            self.state.status, self.state.finished_at = "idle", self._clock()
+            self.state.last_error = "cancelled before the scan started"
+            self._lock.release()  # never raises
+        finally:
+            self._busy.release()
+
+    async def wait(self, *, stop_on_cancel: bool = False) -> None:
+        """Wait until the current scan has finished and released its guards.
+
+        Cancelling the waiter never cancels the scan task itself (it is shielded), so the scan's
+        guarantees cannot be broken from outside. With ``stop_on_cancel=True`` (application
+        shutdown) a cancelled waiter asks the scan to stop cooperatively and still waits until its
+        threads have ended and its guards are released, then re-raises CancelledError.
+        """
+        task = self._task
+        if task is None:
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            me = asyncio.current_task()
+            if me is not None and me.cancelling():  # the WAITER was cancelled, not the scan
+                if stop_on_cancel:
+                    if not task.done() and self._ctx is not None:
+                        self._ctx.token.cancel(STOP_TASK_CANCELLED)
+                    await _settle(task, "scan shutdown")
+                    await self._join_release_thread()
+                raise
+        except Exception:  # noqa: BLE001 - the scan stores its own outcome; waiting never fails
+            pass
+        await self._join_release_thread()
+
+    async def _join_release_thread(self) -> None:
+        t = self._release_thread
+        if t is not None:
+            await _settle(asyncio.to_thread(t.join), "scan guard release")
 
     # --------------------------------------------------------------------- scan
 
@@ -446,8 +504,8 @@ class ScannerService:
                 return
             except TimeoutError:
                 pass
-            try:
-                held = await asyncio.to_thread(self._lock.still_held)
+            try:  # bounded: a check that does not answer in time counts as a lost lock
+                held = await asyncio.to_thread(self._lock.check, self._s.scanner_lock_check_timeout_seconds)
             except Exception as exc:  # noqa: BLE001 - treated as lost: never scan without the lock
                 logger.error("Scan lock check failed: %s", type(exc).__name__)
                 held = False
@@ -458,15 +516,18 @@ class ScannerService:
                 return
 
     async def _run_guarded(self, ctx: _ScanContext, params: dict[str, Any], refresh_universe: bool) -> None:
+        ctx.started = True  # first statement: from here on, the finally below owns the cleanup
         t0 = time.monotonic()
         http0 = self._http.count
         status, error, summary, results = "failed", None, None, None
         interrupted = False
-        loop = asyncio.get_running_loop()
-        deadline = loop.call_later(self._s.scanner_scan_timeout_seconds, ctx.token.cancel, STOP_SCAN_TIMEOUT)
+        deadline: asyncio.TimerHandle | None = None
+        watcher: asyncio.Task | None = None
         stop_watch = asyncio.Event()
-        watcher = asyncio.create_task(self._watch_lock(ctx, stop_watch), name=f"scan-{ctx.run_id}-lock-watch")
         try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.call_later(self._s.scanner_scan_timeout_seconds, ctx.token.cancel, STOP_SCAN_TIMEOUT)
+            watcher = asyncio.create_task(self._watch_lock(ctx, stop_watch), name=f"scan-{ctx.run_id}-lock-watch")
             summary, results = await self._scan(ctx, params, refresh_universe)
         except asyncio.CancelledError:
             interrupted = True
@@ -479,11 +540,13 @@ class ScannerService:
             logger.exception("Scan %s failed", ctx.run_id)
             error = f"unexpected error: {type(exc).__name__}"
         finally:
-            deadline.cancel()
+            if deadline is not None:
+                deadline.cancel()
             reason = ctx.token.reason  # why the scan stopped early (None = it ran to the end)
             ctx.token.cancel(STOP_CLEANUP)  # after an error: whatever still runs stops at its next check
             stop_watch.set()
-            interrupted |= await _settle(watcher, "scan lock watcher")
+            if watcher is not None:
+                interrupted |= await _settle(watcher, "scan lock watcher")
             # Wait until every thread of this scan has really finished BEFORE releasing anything.
             interrupted |= await _settle(
                 asyncio.to_thread(ctx.executor.shutdown, wait=True, cancel_futures=True), "scan threads")

@@ -214,3 +214,18 @@ def test_preliminary_results_are_listed_separately(api, stream_engine):
     assert pre["results"][0]["rank"] is None and pre["results"][0]["preliminary_rank"] == 1
     assert pre["results"][0]["preliminary_reasons"][0] == "partial_history(1h: 300 < 661 candles)"
     assert main["summary"]["instruments_preliminary"] == 1
+
+
+def test_universe_cooldown_also_applies_after_an_exchange_failure(api):
+    from app.market_data.errors import ExchangeError, FailureCategory
+
+    client, svc = api
+    ad = svc.universe._adapter
+    ad.fail_on = ExchangeError(FailureCategory.TIMEOUT)
+    r = client.get("/scanner/universe", params={"refresh": "true"})
+    assert r.status_code == 503 and r.json()["error"]["category"] == "timeout"
+    calls = ad.list_calls
+    for params in ({"refresh": "true"}, {}):  # forced or not: no exchange request during the cooldown
+        r = client.get("/scanner/universe", params=params)
+        assert r.status_code == 429 and "last attempt failed (timeout)" in r.json()["error"]["message"]
+    assert ad.list_calls == calls

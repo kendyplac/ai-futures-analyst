@@ -77,7 +77,8 @@ async def _periodic_scans(settings) -> None:
         if scanner is not None:
             try:
                 await scanner.start(scan_params(settings), manual=False)
-                await scanner.wait()
+                # on shutdown (cancel): stop the scan cooperatively and wait for its cleanup
+                await scanner.wait(stop_on_cancel=True)
             except ScanBusyError:
                 pass
             except Exception:  # noqa: BLE001 - never kill the app

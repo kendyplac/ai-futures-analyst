@@ -6,6 +6,7 @@ used in tests) only get an in-process guard, which is documented as a limitation
 """
 
 import logging
+import threading
 import zlib
 
 from sqlalchemy import Connection, Engine, text
@@ -61,6 +62,56 @@ class SingleInstanceLock:
             logger.error("Single-instance lock connection lost: %s", type(exc).__name__)
             self._held = False
             return False
+
+    def check(self, timeout: float) -> bool:
+        """still_held with a client-side time limit (used by the market scanner).
+
+        The probe runs in a helper thread. If it does not answer within ``timeout`` seconds the
+        lock counts as LOST: the connection is abandoned (closed in the background once the probe
+        returns) and never used again, so a later release() cannot block on it. The next
+        try_acquire() opens a fresh connection; if the old session is in fact still alive and
+        holding the lock, PostgreSQL refuses the new attempt, so abandoning is always safe.
+        No server or TCP settings are changed.
+        """
+        if not self._held:
+            return False
+        conn = self._conn
+        if conn is None:
+            return True  # in-process lock (non-PostgreSQL): nothing to probe
+        outcome: dict[str, str] = {}
+
+        def probe() -> None:
+            try:
+                conn.execute(text("SELECT 1"))
+                outcome["ok"] = "1"
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = type(exc).__name__
+
+        prober = threading.Thread(target=probe, name=f"lock-check-{self._name}", daemon=True)
+        prober.start()
+        prober.join(timeout)
+        if prober.is_alive():
+            logger.error("Single-instance lock check did not answer within %.1fs; treating the lock as lost", timeout)
+            self._abandon(conn, prober)
+            return False
+        if "error" in outcome:
+            logger.error("Single-instance lock connection lost: %s", outcome["error"])
+            self._held = False
+            return False
+        return True
+
+    def _abandon(self, conn: Connection, prober: threading.Thread) -> None:
+        if self._conn is conn:
+            self._conn, self._held = None, False
+
+        def close_later() -> None:
+            prober.join()  # a connection is never closed while another thread still uses it
+            try:
+                conn.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Closing an abandoned lock connection failed: %s", type(exc).__name__)
+
+        threading.Thread(target=close_later, name=f"lock-close-{self._name}", daemon=True).start()
 
     def release(self) -> None:
         if not self._held and self._conn is None:
