@@ -1,4 +1,4 @@
-"""Read-only derivatives API (Stage 7.1 funding, Stage 7.2 open interest, Stage 7.3 long/short). Reads the database only - it never calls an
+"""Read-only derivatives API (Stage 7.1 funding, 7.2 open interest, 7.3 long/short, 7.4 liquidations). Reads the database only - it never calls an
 exchange and never starts a collector. Decimals are returned as strings (exact)."""
 
 import re
@@ -167,6 +167,52 @@ def long_short(
         view = long_short_view(DerivativesRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
                                dataset=dataset, period=timeframe, as_of=as_of, start=as_of - timedelta(days=days),
                                limit=limit, zscore=zscore, include_provisional=include_provisional)
+    except ValueError as exc:
+        return _error(422, "invalid_parameter", str(exc))
+    except SQLAlchemyError as exc:
+        return _error(503, "database_error", f"derivatives tables unavailable ({type(exc).__name__}); "
+                                             "are the migrations applied (alembic upgrade head)?")
+    return JSONResponse(content=exact_json(view))
+
+
+@router.get("/liquidations/{exchange}/{symbol}")
+def liquidations(
+    exchange: Annotated[Literal["okx"], Path()],
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{2,40}$")],
+    hours: Annotated[int, Query(ge=1, le=720, description="window length when 'start' is not given")] = 24,
+    start: Annotated[datetime | None, Query(description="window start (ISO with timezone)")] = None,
+    end: Annotated[datetime | None, Query(description="window end (ISO with timezone); capped at as_of")] = None,
+    as_of: Annotated[datetime | None, Query(description="ISO time with timezone; default now; never in the future")] = None,
+    side: Literal["long", "short"] | None = None,
+    bucket_seconds: Annotated[int, Query(ge=60, le=86400)] = 3600,
+    limit: Annotated[int, Query(ge=1, le=2000)] = 200,
+    engine: Engine | None = Depends(get_engine),
+) -> Any:
+    """Stored liquidations of one instrument as known at ``as_of``: events, descriptive analytics, the
+    stream's coverage and freshness. A SAMPLE of OKX's public stream, not all liquidations. Not a signal."""
+    from app.derivatives.liquidations import liquidation_view
+
+    symbol = symbol.upper()
+    if not _USDT_SWAP.fullmatch(symbol):
+        return _error(422, "invalid_symbol", "symbol must be an OKX USDT perpetual, e.g. BTC-USDT-SWAP")
+    now = datetime.now(UTC)
+    for name, value in (("as_of", as_of), ("start", start), ("end", end)):
+        if value is not None and value.tzinfo is None:
+            return _error(422, f"invalid_{name}", f"{name} needs a timezone, e.g. 2026-11-28T12:00:00Z")
+    if as_of is None:
+        as_of = now
+    elif as_of > now:
+        return _error(422, "invalid_as_of", "as_of cannot be in the future")
+    as_of = as_of.astimezone(UTC)
+    end = min(end.astimezone(UTC), as_of) if end is not None else as_of
+    start = start.astimezone(UTC) if start is not None else end - timedelta(hours=hours)
+    if start >= end:
+        return _error(422, "invalid_window", "start must be before end (end is capped at as_of)")
+    if engine is None:
+        return _error(503, "database_not_configured", "No database is configured.")
+    try:
+        view = liquidation_view(DerivativesRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
+                                as_of=as_of, start=start, end=end, limit=limit, bucket_seconds=bucket_seconds, side=side)
     except ValueError as exc:
         return _error(422, "invalid_parameter", str(exc))
     except SQLAlchemyError as exc:

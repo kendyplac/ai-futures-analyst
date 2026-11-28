@@ -139,7 +139,7 @@ class DerivativesRepository:
                 counts["inserted" if key not in before else "updated"] += 1
             elif stored.is_final and not row["is_final"]:
                 counts["skipped_stale"] += 1  # a provisional version after the final one
-            elif _differs(stored, row):
+            elif _differs(stored, row, ds.ignored_for_conflict):
                 counts["conflicts" if stored.is_final else "skipped_stale"] += 1
             else:
                 counts["skipped_duplicates"] += 1
@@ -261,5 +261,5 @@ def _validate_numbers(ds: Dataset, rows: list[dict[str, Any]]) -> None:
                     raise ValueError(f"{ds.name}.{name}: {exc}") from None
 
 
-def _differs(obj: Any, row: dict[str, Any]) -> bool:
-    return any(getattr(obj, k) != v for k, v in row.items() if k not in _IGNORED_FOR_CONFLICT)
+def _differs(obj: Any, row: dict[str, Any], also_ignored: frozenset[str] = frozenset()) -> bool:
+    return any(getattr(obj, k) != v for k, v in row.items() if k not in _IGNORED_FOR_CONFLICT and k not in also_ignored)

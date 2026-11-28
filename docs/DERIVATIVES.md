@@ -5,8 +5,8 @@ liquidations. No API keys, no orders, no signals.
 
 **Stage 7.0** added the time model, units, tables, repository, freshness and settings.
 **Stage 7.1** added the funding-rate collector, **Stage 7.2** the open-interest collector and
-**Stage 7.3** the long/short ratio collector (all below). Liquidations (7.4) are not implemented yet.
-Nothing is scheduled; collection is manual and disabled by default (`AFA_DERIVATIVES_ENABLED=false`).
+**Stage 7.3** the long/short ratio collector and **Stage 7.4** the liquidation stream collector (all
+below). Nothing is scheduled; collection is manual and disabled by default (`AFA_DERIVATIVES_ENABLED=false`).
 
 ## Stage 7.1 - funding-rate collector (OKX)
 
@@ -241,6 +241,118 @@ Analytics (`long_short_analytics.py`; one series, final bars only):
   prove a capital flow. Top-trader ratios are neither forecasts nor ratios of all participants.
   There are no signals.
 
+## Stage 7.4 - liquidation stream collector (OKX)
+
+> **A sample, not market totals.** OKX: "This data doesn't represent the total number of
+> liquidations on OKX." Events are lost while disconnected; reconnects do not replay them; there is
+> no documented historical endpoint, so **there is no backfill**. Nothing here is a signal.
+
+```bash
+python -m app.derivatives liquidations-start [--symbols BTC-USDT-SWAP,ETH-USDT-SWAP] [--duration 600]  # foreground
+python -m app.derivatives liquidations-latest --symbols BTC-USDT-SWAP [--hours 24] [--rows 10]
+python -m app.derivatives liquidations-history --symbols BTC-USDT-SWAP [--hours 24] [--rows 50] [--side long|short]
+python -m app.derivatives liquidations-analytics --symbols BTC-USDT-SWAP [--hours 24] [--bucket 3600]
+python -m app.derivatives liquidations-status [--hours 24]       # stream coverage, gaps, events per instrument
+curl 'http://127.0.0.1:8000/derivatives/liquidations/okx/BTC-USDT-SWAP?hours=24&bucket_seconds=3600'
+```
+
+`liquidations-start` needs `AFA_DERIVATIVES_ENABLED=true` and runs in the foreground until
+`--duration` elapses or Ctrl+C / SIGTERM. There is no `liquidations-stop`: stopping is the signal.
+A single-instance lock is used: a PostgreSQL advisory lock, in-process only on SQLite. Exit codes:
+* 0: a normal stop;
+* 1: a collection problem (instrument list, unknown symbols, circuit breaker, database, rejected
+  subscription, unsaved events);
+* 2: invalid arguments;
+* 3: collection is disabled.
+
+API `GET /derivatives/liquidations/{exchange}/{symbol}` (read-only) takes these parameters:
+* `hours` (1..720), or `start` / `end` with a timezone (`end` is capped at `as_of`);
+* `as_of` (not in the future);
+* `side` (`long` / `short`), `bucket_seconds` (60..86400, at most 1000 buckets) and `limit`.
+
+It returns rows, analytics, `coverage`, `freshness` and `limitations`. Decimals are exact strings and
+times are UTC. 422 for invalid input, 503 without a database.
+
+**Channel** (official docs + live session 2026-11-28): `wss://ws.okx.com/ws/v5/public`, subscribed
+with `{"op": "subscribe", "args": [{"channel": "liquidation-orders", "instType": "SWAP"}]}`.
+* **Ack:** `{"event": "subscribe", "arg": {...}, "connId": ...}`.
+* **Push:** `{"arg": {...}, "data": [{"instId", "instType", "instFamily", "uly", "details": [...]}]}`.
+  This is one group per instrument with one or more liquidations; live, each frame had one group
+  with one detail.
+* **Port:** `:8443` was not reachable through this environment's proxy; the default port 443 works.
+
+| OKX field | meaning | stored as |
+|---|---|---|
+| `instId` | instrument (any SWAP) | `symbol`; only active USDT-margined crypto perpetuals are kept (inverse, equity / commodity swaps, unknown instruments are counted and skipped) |
+| `side` | side of the liquidation ORDER: `sell` closes a long, `buy` closes a short | `order_side`; `liquidated_side` = long / short derived from it |
+| `posSide` | `long` / `short` (hedge mode) or `net` | `pos_side`; must agree with `side` (else the event is rejected) |
+| `sz` | quantity, CONTRACTS for SWAP | `size_contracts` exactly; `size_coin = sz x ctVal x ctMult` (CALCULATED from the live instrument list, with `contract_value`, only when ctVal/ctMult/ctValCcy are known) |
+| `bkPx` | "liquidation mark price": price of the transaction with the liquidation account, NOT a market fill | `bankruptcy_price`, `price_ccy` = the quote currency |
+| `bkLoss` | bankruptcy loss; OKX documents no currency | `bankruptcy_loss` as published (live: always "0") |
+| `ccy` | only for MARGIN | not stored for SWAP |
+| `ts` | liquidation time (ms) | `event_time` |
+
+Timing and duplicates:
+* **Times:** `received_at` = delivery time and `available_at = max(ts, received_at)`. OKX pushes out
+  of order and sometimes very late: live, events about 26 h old arrived right after subscribing. Such
+  an event is never visible to an `as_of` read before it was delivered. A `ts` more than 5 min in the
+  future is rejected.
+* **Natural key:** (exchange, symbol, ts, liquidated side, sz, bkPx), because OKX sends no id. A
+  re-delivered event, for example after a reconnect, is a duplicate and the first delivery stays
+  stored. The repository ignores `available_at` when comparing liquidations
+  (`Dataset.ignored_for_conflict`). Two genuinely distinct liquidations with identical key fields
+  are stored once (documented limitation).
+
+Runtime and coverage:
+* **Connection:** the Stage 4 `ConnectionManager` handles subscribe, the OKX text `ping`/`pong`
+  watchdog, reconnect with exponential backoff and jitter, full re-subscription and stop-safety.
+* **Parsing:** each liquidation is validated on its own. A malformed frame is counted and dropped,
+  and the connection stays.
+* **Buffer:** bounded (`buffer_max`, default 5000) and written every 2 s in a worker thread, at most
+  500 rows per atomic save, so the event loop never blocks.
+  * A full buffer drops further events, counts them and closes the coverage interval
+    (`buffer_overflow`): the loss is visible.
+  * On stop the buffer is flushed.
+* **Circuit breaker:** 10 connects in a row without an acknowledged subscription, or
+  `AFA_DERIVATIVES_MAX_CONSECUTIVE_FAILURES` database errors in a row, stop the run. An OKX
+  subscription error 60012 / 60018 is fatal. A notice 64008 makes the collector reconnect.
+* **Coverage** (`derivative_coverage_intervals`, scope `SWAP`): an interval opens on the
+  subscription ack and moves forward with every frame (including `pong`). It closes on disconnect
+  (with the error category), stop or overflow. Gaps between intervals are periods with unknown
+  liquidations.
+* **Freshness:** based on the stream's last frame, not on the last liquidation. STALE after
+  `AFA_DERIVATIVES_FRESHNESS_LIQUIDATIONS_SECONDS`; PARTIAL when window coverage is below
+  `AFA_DERIVATIVES_LIQUIDATIONS_MIN_COVERAGE`.
+
+Analytics (`liquidations_analytics.py`, one instrument):
+* events by liquidated side;
+* contracts per side, and coin size per currency;
+* size min / max / mean in contracts;
+* bankruptcy-price range in its currency;
+* `bkLoss` count / non-zero count / sum as published, currency `null`;
+* time buckets with events, long / short counts, contracts and each bucket's coverage (a zero with
+  coverage 0 is "not observed");
+* the latest events;
+* delivery: late events (more than 60 s after `ts`) and events outside coverage;
+* coverage sessions, reconnects, gaps and end reasons.
+
+Across instruments only counts are given (`liquidations-status`); sizes of different contracts are
+never added. There is no long-vs-short interpretation and no signal.
+
+Not used: `GET /api/v5/public/liquidation-orders` answered live (`code 0`, needs `uly`), but it is
+not in the current official documentation, so no backfill is built on it.
+
+**Live check (2026-11-28, 150 s, temporary SQLite).** The stream delivered 8 liquidations, and 7 were
+stored; the 8th was on an instrument that is not eligible. In a comparison with that undocumented
+REST endpoint:
+* every stored event matched exactly (`ts`, `side`, `posSide`, `sz`, `bkPx`);
+* the stream delivered only **5 of the 8** MMT-USDT-SWAP liquidations that REST listed for the same
+  span, and **1 of 2** for TRUMP-USDT-SWAP, while connected.
+
+The pattern looks like at most about one push per instrument per second, but OKX does not document a
+rule, so it is not assumed. Treat every count as a lower bound of what OKX published, never as a
+total.
+
 ## Modules (`app/derivatives/`)
 
 | File | Responsibility |
@@ -253,8 +365,10 @@ Analytics (`long_short_analytics.py`; one series, final bars only):
 | `open_interest_analytics.py` | Descriptive open-interest analytics per unit (pure functions) |
 | `long_short.py` | Stage 7.3 long/short collector (4 datasets, current + history) and `long_short_view` (read side) |
 | `long_short_analytics.py` | Descriptive long/short statistics of one series, calculated shares (pure functions) |
+| `liquidations.py` | Stage 7.4 liquidation stream collector (async, explicit start), record builder, `liquidation_view` / `stream_health` |
+| `liquidations_analytics.py` | Descriptive liquidation statistics of one instrument, coverage summary, limitations (pure functions) |
 | `collecting.py` | Shared collector pieces: enable check, run limits (budget, circuit breaker), job timeout, instrument selection |
-| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`, `/open-interest/...`, `/long-short/...`; CLI |
+| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`, `/open-interest/...`, `/long-short/...`, `/liquidations/...`; CLI |
 | `schemas.py` | Dataset registry: table, natural key, allowed filters, unit of every numeric column |
 | `repository.py` | Idempotent batch upserts and point-in-time reads (`as_of` is mandatory); no network |
 | `freshness.py` | `OK / STALE / PARTIAL / NO_DATA / UNSUPPORTED`, coverage of a time window, per-metric thresholds |

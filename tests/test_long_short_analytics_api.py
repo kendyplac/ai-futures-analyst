@@ -91,7 +91,7 @@ def test_validation_empty_and_no_signal_vocabulary():
 
 
 def fill(engine, now):
-    newest = now.replace(minute=0, second=0, microsecond=0)
+    newest = (now - timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0)  # exactly one provisional bar
     hist = {}
     for ds, sym, base in (("accounts", "BTC-USDT-SWAP", 3), ("top_accounts", "BTC-USDT-SWAP", 2),
                           ("top_positions", "BTC-USDT-SWAP", 0), ("currency_accounts", "BTC", 5)):
@@ -223,9 +223,9 @@ def test_api_without_database_and_no_data(engine):
 
 def test_api_has_no_write_or_trading_routes():
     paths = {p: sorted(ops) for p, ops in app.openapi()["paths"].items() if p.startswith("/derivatives")}
-    assert paths == {"/derivatives/funding/{exchange}/{symbol}": ["get"],
-                     "/derivatives/open-interest/{exchange}/{symbol}": ["get"],
-                     "/derivatives/long-short/{exchange}/{symbol}": ["get"]}
+    assert all(ops == ["get"] for ops in paths.values())  # read-only (later stages add more GET routes)
+    assert {"/derivatives/funding/{exchange}/{symbol}", "/derivatives/open-interest/{exchange}/{symbol}",
+            "/derivatives/long-short/{exchange}/{symbol}"} <= set(paths)
 
 
 # ------------------------------------------------------------------ CLI
@@ -240,7 +240,7 @@ def run_cli(args, engine, adapter=None, monkeypatch=None, enabled=True):
 
 def test_cli_commands(engine, monkeypatch, capsys):
     now = datetime.now(UTC)
-    newest = now.replace(minute=0, second=0, microsecond=0)
+    newest = (now - timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0)  # exactly one provisional bar
     hist = {(d, s): [bar(d, s, newest - i * H, value=f"{k}.{30 - i:02d}") for i in range(30)]
             for d, s, k in (("accounts", "BTC-USDT-SWAP", 3), ("top_accounts", "BTC-USDT-SWAP", 2),
                             ("top_positions", "BTC-USDT-SWAP", 0), ("currency_accounts", "BTC", 5))}

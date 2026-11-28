@@ -72,3 +72,14 @@ Recorded on 2026-11-28 at 19:18 UTC (HTTP 200), unmodified rows:
 
 The newest bar of each response was still open when recorded. Pages, gaps, errors and other symbols
 used in the tests are synthetic.
+
+## OKX liquidation stream (REAL recorded session, Stage 7.4)
+
+* `okx_ws_real_liquidations.jsonl` is a REAL 90 s session on `wss://ws.okx.com/ws/v5/public`,
+  subscribed to `liquidation-orders` / `instType=SWAP`, recorded on 2026-11-28 from 19:40 UTC. It
+  holds 16 unmodified frames, one JSON object per line: `{"received_at_unix": <local receive time>,
+  "raw": <frame>}`.
+* Contents: the subscription ack, 13 data frames (one liquidation each) and 2 `pong` replies.
+* Three of the events (SNXX, SNDK, SOXL) were about 26 h old when delivered: real out-of-order
+  delivery.
+* Transport failures, malformed frames, batches and other instruments in the tests are synthetic.

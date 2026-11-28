@@ -1,5 +1,5 @@
-"""Derivatives CLI (Stage 7.1 funding, Stage 7.2 open interest, Stage 7.3 long/short). One-shot
-commands; nothing runs in the background.
+"""Derivatives CLI (Stage 7.1 funding, 7.2 open interest, 7.3 long/short, 7.4 liquidations). One-shot
+commands; nothing runs in the background (``liquidations-start`` runs in the foreground until stopped).
 
     python -m app.derivatives funding-current [--symbols A,B]
     python -m app.derivatives funding-history --symbols A,B (--days N | --start ISO --end ISO)
@@ -20,9 +20,16 @@ commands; nothing runs in the background.
     python -m app.derivatives ls-analytics --symbols A,B [--dataset ...] [--timeframe 1H] [--days 7] [--zscore 3]
     python -m app.derivatives ls-status [--symbols A,B] [--currencies BTC] [--timeframes 5m,1H,1D]
 
-``funding-current``, ``funding-history``, ``oi-current``, ``oi-backfill``, ``ls-current`` and
-``ls-backfill`` call the OKX public API (no keys) and need AFA_DERIVATIVES_ENABLED=true; all other
-commands only read the database. For ``currency_accounts`` the symbol is a currency (e.g. BTC).
+    python -m app.derivatives liquidations-start [--symbols A,B] [--duration SECONDS]   # foreground; Ctrl+C stops
+    python -m app.derivatives liquidations-latest --symbols A,B [--rows 10]
+    python -m app.derivatives liquidations-history --symbols A,B [--hours 24] [--rows 50] [--side long|short]
+    python -m app.derivatives liquidations-analytics --symbols A,B [--hours 24] [--bucket 3600]
+    python -m app.derivatives liquidations-status [--hours 24]
+
+``funding-current``, ``funding-history``, ``oi-current``, ``oi-backfill``, ``ls-current``,
+``ls-backfill`` and ``liquidations-start`` call the OKX public API / WebSocket (no keys) and need
+AFA_DERIVATIVES_ENABLED=true; all other commands only read the database. For ``currency_accounts``
+the symbol is a currency (e.g. BTC). There is no liquidation backfill: OKX documents no history.
 """
 
 import argparse
@@ -69,7 +76,7 @@ def _dump(obj: Any) -> str:
 
 
 def main(argv: list[str] | None = None, *, engine: Any = None,
-         adapter_factory: Callable[[Any], Any] | None = None) -> int:
+         adapter_factory: Callable[[Any], Any] | None = None, ws_connect: Any = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m app.derivatives")
     sub = ap.add_subparsers(dest="cmd", required=True)
     cur = sub.add_parser("funding-current", help="store the current funding view (estimates)")
@@ -135,6 +142,20 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
     lss.add_argument("--symbols")
     lss.add_argument("--currencies")
     lss.add_argument("--timeframes", default="5m,1H,1D")
+    lqs = sub.add_parser("liquidations-start", help="collect the OKX liquidation stream (foreground, until stopped)")
+    lqs.add_argument("--symbols", help="only these instruments; default: all active USDT-margined crypto perpetuals")
+    lqs.add_argument("--duration", type=float, help="stop after this many seconds (default: until Ctrl+C / SIGTERM)")
+    for name, help_text in (("liquidations-latest", "latest stored liquidations"),
+                            ("liquidations-history", "stored liquidations of a window"),
+                            ("liquidations-analytics", "liquidation analytics and coverage")):
+        p = sub.add_parser(name, help=f"{help_text} (database only)")
+        p.add_argument("--symbols", required=True)
+        p.add_argument("--hours", type=int, default=24)
+        p.add_argument("--rows", type=int, default=10 if name == "liquidations-latest" else 50)
+        p.add_argument("--side", choices=["long", "short"])
+        p.add_argument("--bucket", type=int, default=3600, help="bucket seconds for analytics")
+    lqst = sub.add_parser("liquidations-status", help="stream coverage, freshness and events per instrument (database only)")
+    lqst.add_argument("--hours", type=int, default=24)
     args = ap.parse_args(argv)
 
     settings = get_settings()
@@ -153,6 +174,8 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
         return _open_interest(args, settings, repo, now, adapter_factory)
     if args.cmd.startswith("ls-"):
         return _long_short(args, settings, repo, now, adapter_factory)
+    if args.cmd.startswith("liquidations-"):
+        return _liquidations(args, settings, repo, engine, now, adapter_factory, ws_connect)
 
     if args.cmd in ("funding-current", "funding-history"):
         if adapter_factory is None:
@@ -394,6 +417,96 @@ def _long_short(args: argparse.Namespace, settings: Any, repo: DerivativesReposi
         out_list.append(view)
     print(_dump(out_list))
     return 0
+
+
+def _liquidations(args: argparse.Namespace, settings: Any, repo: DerivativesRepository, engine: Any, now: datetime,
+                  adapter_factory: Callable[[Any], Any] | None, ws_connect: Any) -> int:
+    from app.derivatives.liquidations import LiquidationCollector, instrument_counts, liquidation_view, stream_health
+    from app.derivatives.liquidations_analytics import LIMITATIONS
+
+    if args.cmd == "liquidations-start":
+        return _liquidations_start(args, settings, repo, engine, adapter_factory, ws_connect, LiquidationCollector)
+    if args.hours < 1 or args.hours > 720:
+        print("--hours must be 1..720", file=sys.stderr)
+        return 2
+    start = now - timedelta(hours=args.hours)
+    if args.cmd == "liquidations-status":
+        health, _ = stream_health(repo, settings, exchange=settings.derivatives_exchange, as_of=now, start=start, end=now)
+        out = {"enabled": settings.derivatives_enabled, "scheduled_collection": False, "window_hours": args.hours,
+               **health,
+               "events_per_instrument": instrument_counts(engine, exchange=settings.derivatives_exchange,
+                                                          as_of=now, start=start, end=now),
+               "limitations": LIMITATIONS}
+        print(_dump(out))
+        return 0
+    if args.rows < 1:
+        print("--rows must be >= 1", file=sys.stderr)
+        return 2
+    out_list = []
+    for symbol in _symbols(args.symbols):
+        try:
+            view = liquidation_view(repo, settings, exchange=settings.derivatives_exchange, symbol=symbol, as_of=now,
+                                    start=start, limit=args.rows, bucket_seconds=args.bucket, side=args.side)
+        except ValueError as exc:
+            print(f"invalid request: {exc}", file=sys.stderr)
+            return 2
+        if args.cmd == "liquidations-latest":
+            view = {k: view[k] for k in ("symbol", "as_of", "freshness", "meaning")} | {
+                "events_in_window": view["analytics"]["events"], "latest": view["rows"][::-1]}
+        elif args.cmd == "liquidations-history":
+            view.pop("analytics")
+        else:
+            view.pop("rows")
+        out_list.append(view)
+    print(_dump(out_list))
+    return 0
+
+
+def _liquidations_start(args: argparse.Namespace, settings: Any, repo: DerivativesRepository, engine: Any,
+                        adapter_factory: Callable[[Any], Any] | None, ws_connect: Any, collector_cls: Any) -> int:
+    import asyncio
+    import signal
+
+    from app.market_data.stream.lock import SingleInstanceLock
+
+    if not settings.derivatives_enabled:
+        print("derivatives collection is disabled (AFA_DERIVATIVES_ENABLED=false). Set AFA_DERIVATIVES_ENABLED=true "
+              "to collect (public data only, no keys).", file=sys.stderr)
+        return 3
+    if args.duration is not None and args.duration <= 0:
+        print("--duration must be > 0", file=sys.stderr)
+        return 2
+    if adapter_factory is None:
+        from app.market_data.exchange import create_adapter
+
+        adapter_factory = lambda s: create_adapter(s, s.derivatives_exchange)  # noqa: E731
+    adapter = adapter_factory(settings)
+    kwargs: dict[str, Any] = {"symbols": _symbols(args.symbols) or None,
+                              "lock": SingleInstanceLock(engine, f"afa-liquidations-{settings.derivatives_exchange}")}
+    if ws_connect is not None:
+        kwargs["connect"] = ws_connect
+    collector = collector_cls(settings, repo, adapter, **kwargs)
+
+    async def go() -> Any:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, collector.request_stop, f"signal({sig.name})")
+            except (NotImplementedError, RuntimeError):  # not the main thread (tests) / unsupported platform
+                pass
+        return await collector.run(duration_seconds=args.duration)
+
+    try:
+        report = asyncio.run(go())
+    finally:
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            close()
+    print(_dump(report))
+    if report.error is not None:
+        return 1
+    return 0 if report.unsaved == 0 and not (report.stop_reason or "").startswith(("circuit_open", "database_error",
+                                                                                     "subscription_rejected")) else 1
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ class Dataset:
     # Filters every read MUST give, because rows that differ in them are different measurements
     # (e.g. a funding estimate vs a settled rate). Without them a "latest" value would be arbitrary.
     required_filters: tuple[str, ...] = ()
+    # Columns besides received_at / source that do not make a re-delivery of the same fact a conflict.
+    # Liquidations (Stage 7.4): available_at = when the stream delivered the event, so a re-push of the
+    # same event is a duplicate (the first delivery stays stored), not a conflicting value.
+    ignored_for_conflict: frozenset[str] = frozenset()
 
 
 DATASETS: dict[str, Dataset] = {
@@ -59,6 +63,7 @@ DATASETS: dict[str, Dataset] = {
         "liquidations", DerivativeLiquidation, LiquidationRecord,
         key=("exchange", "symbol", "slot_time", "liquidated_side", "size_contracts", "bankruptcy_price"),
         filters=frozenset({"liquidated_side", "source"}),
+        ignored_for_conflict=frozenset({"available_at"}),
         units={"size_contracts": "contracts", "contract_value": "size of one contract, currency in contract_value_ccy",
                "size_coin": "coin, currency in size_coin_ccy",
                "bankruptcy_price": "price, quote currency in price_ccy (bankruptcy price, not a fill)",

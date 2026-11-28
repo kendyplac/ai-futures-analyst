@@ -206,3 +206,26 @@ class MarkPrice:
     index_price: Decimal | None  # None when the exchange does not provide it
     ts: datetime
     source: str
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidationEvent:
+    """One liquidation as published by the exchange's public liquidation stream (Stage 7.4).
+
+    ``side`` is the side of the liquidation ORDER (OKX ``side``: "sell" closes a long position, "buy"
+    closes a short one); ``liquidated_side`` is the position that was liquidated, derived from it.
+    ``size`` is OKX ``sz`` exactly (contracts for SWAP/FUTURES), ``bankruptcy_price`` OKX ``bkPx`` (not a
+    fill price), ``bankruptcy_loss`` OKX ``bkLoss`` as published (its currency is not documented)."""
+
+    exchange: str
+    inst_type: str
+    symbol: str
+    side: str
+    pos_side: str | None
+    liquidated_side: str
+    size: Decimal
+    bankruptcy_price: Decimal
+    bankruptcy_loss: Decimal | None
+    ccy: str | None
+    ts: datetime
+    source: str

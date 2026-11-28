@@ -210,3 +210,14 @@ limiting). `step_statistics`, `change` and `missing_bars` in `open_interest_anal
 shared with long/short. The long/short repository reads now require `source`. No new tables or
 migrations, and no scanner integration.
 
+Stage 7.4 adds `liquidations.py`, an asyncio collector for OKX's public `liquidation-orders`
+WebSocket. It reuses the Stage 4 `ConnectionManager`, `Backoff` and `SingleInstanceLock`, does its
+database work in worker threads and records coverage intervals. Alongside it come
+`app/market_data/okx_liquidations.py` (frame parsing), `liquidations_analytics.py`, a read-only
+`/derivatives/liquidations/...` route and `liquidations-*` CLI commands. The collector is started
+only by `liquidations-start` and is not embedded in the API process.
+
+The repository's conflict check is now dataset-specific (`Dataset.ignored_for_conflict`): for
+liquidations, a later re-delivery is a duplicate. No new tables or migrations, and no scanner
+integration.
+

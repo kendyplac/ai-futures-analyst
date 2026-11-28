@@ -137,7 +137,7 @@ def hours_back(sym, n, newest, base=1000):
 @pytest.fixture
 def filled(engine, monkeypatch):
     now = datetime.now(UTC)
-    newest = now.replace(minute=0, second=0, microsecond=0)
+    newest = (now - timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0)  # exactly one provisional bar
     ad = FakeOI([contract("BTC-USDT-SWAP")], [snap("BTC-USDT-SWAP", "3220104.83000001492", "32201.0483000001492",
                                                    "1912355856.4404088606896", ts=now - timedelta(seconds=5))],
                 history={"BTC-USDT-SWAP": hours_back("BTC-USDT-SWAP", 30, newest)})
@@ -227,14 +227,15 @@ def run_cli(args, engine, adapter=None, monkeypatch=None, enabled=True):
 
 def test_cli_commands(engine, monkeypatch, capsys):
     now = datetime.now(UTC)
-    newest = now.replace(minute=0, second=0, microsecond=0)
+    newest = (now - timedelta(minutes=5)).replace(minute=0, second=0, microsecond=0)  # exactly one provisional bar
     ad = FakeOI([contract("BTC-USDT-SWAP")], [snap("BTC-USDT-SWAP", ts=now - timedelta(seconds=5))],
                 history={"BTC-USDT-SWAP": hours_back("BTC-USDT-SWAP", 30, newest)})
     assert run_cli(["oi-current", "--symbols", "BTC-USDT-SWAP"], engine, ad, monkeypatch) == 0
     assert json.loads(capsys.readouterr().out)["stored"] == 1
     assert run_cli(["oi-backfill", "--symbols", "BTC-USDT-SWAP", "--period", "1H", "--days", "1"], engine, ad, monkeypatch) == 0
     [rep] = json.loads(capsys.readouterr().out)
-    assert rep["in_range"] in (24, 25) and rep["provisional"] == 1 and rep["save"]["inserted"] == rep["in_range"]
+    expected = sum(1 for i in range(30) if newest - i * H >= now - timedelta(days=1))  # bars inside the 1-day window
+    assert rep["in_range"] == expected and rep["provisional"] == 1 and rep["save"]["inserted"] == rep["in_range"]
     assert run_cli(["oi-latest", "--symbols", "BTC-USDT-SWAP"], engine, None, monkeypatch) == 0
     [latest] = json.loads(capsys.readouterr().out)
     assert latest["latest"]["oi_contracts"] == "1000" and latest["source"] == SOURCE_CURRENT

@@ -408,3 +408,18 @@ separate series and never combined:
 The exchange ratio is stored as published. Shares are calculated only for display and labelled as
 such. Analytics are descriptive, not signals. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+## Derivatives: liquidations (Stage 7.4)
+
+```bash
+export AFA_DERIVATIVES_ENABLED=true                       # collection is off by default
+python -m app.derivatives liquidations-start --duration 600   # foreground; Ctrl+C stops it
+python -m app.derivatives liquidations-analytics --symbols BTC-USDT-SWAP --hours 24
+python -m app.derivatives liquidations-status
+curl 'http://127.0.0.1:8000/derivatives/liquidations/okx/BTC-USDT-SWAP?hours=24'
+```
+
+OKX's public liquidation WebSocket is a **sample, not all liquidations**. Events are lost while
+disconnected, and there is no backfill. Sizes stay in contracts per instrument, the bankruptcy
+price is not a fill price, and coverage and gaps are shown with every result. Not a signal.
+Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+
