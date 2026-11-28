@@ -32,6 +32,19 @@ class UTCDateTime(TypeDecorator):
         return value.astimezone(UTC)
 
 
+def canonical_decimal(number: Decimal) -> Decimal:
+    """The same number without trailing zeros (1.2300 -> 1.23, 100 -> 1E+2, -0.0 -> 0), computed from the
+    digit tuple only - no Decimal context, so the value can never change."""
+    sign, digits, exponent = number.as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    if digits == [0]:
+        return Decimal(0)  # 0, -0, 0.000 are all the same number
+    return Decimal((sign, tuple(digits), exponent))
+
+
 def fit_decimal(value, precision: int, scale: int) -> Decimal:
     """Check that ``value`` fits NUMERIC(precision, scale) WITHOUT rounding and return its canonical
     form (trailing zeros removed; numerically identical). Uses only the digit tuple of the Decimal -
@@ -41,18 +54,15 @@ def fit_decimal(value, precision: int, scale: int) -> Decimal:
     number = value if isinstance(value, Decimal) else Decimal(str(value))  # exact for int / str
     if not number.is_finite():
         raise ValueError("non-finite decimal is not allowed")
-    sign, digits, exponent = number.as_tuple()
-    digits = list(digits)
-    while len(digits) > 1 and digits[-1] == 0:  # exact: 1.2300 -> 1.23, 100 -> 1E+2
-        digits.pop()
-        exponent += 1
-    if digits == [0]:
-        return Decimal(0)  # 0, -0, 0.000 are all the same number
+    canonical = canonical_decimal(number)
+    if canonical == 0:
+        return canonical
+    _, digits, exponent = canonical.as_tuple()
     decimals = max(0, -exponent)
     int_digits = max(0, len(digits) + exponent)  # digits before the decimal point
     if decimals > scale or int_digits > precision - scale:
         raise ValueError(f"{number} does not fit NUMERIC({precision}, {scale}) without rounding")
-    return Decimal((sign, tuple(digits), exponent))
+    return canonical
 
 
 class ExactDecimal(TypeDecorator):
@@ -92,4 +102,7 @@ class ExactDecimal(TypeDecorator):
     def process_result_value(self, value, dialect):
         if value is None:
             return None
-        return value if isinstance(value, Decimal) else Decimal(str(value))
+        number = value if isinstance(value, Decimal) else Decimal(str(value))
+        # PostgreSQL pads to the column scale (0.000048174413888600); return the same canonical value
+        # on every backend so reads and outputs do not depend on the database.
+        return canonical_decimal(number)

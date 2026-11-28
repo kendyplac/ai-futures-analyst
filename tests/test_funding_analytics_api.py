@@ -174,3 +174,18 @@ def test_cli_commands(engine, monkeypatch, capsys):
     assert run_cli(["funding-current"], engine, ad, monkeypatch, enabled=False) == 3  # disabled: refused
     assert run_cli(["funding-history", "--symbols", "BTC-USDT-SWAP", "--start", "2026-11-01T00:00:00Z",
                     "--end", "2026-10-01T00:00:00Z"], engine, ad, monkeypatch) == 2
+
+
+def test_reads_are_canonical_on_every_backend():
+    """PostgreSQL returns NUMERIC(38, 18) padded to its scale; the type returns the same canonical value
+    as SQLite, so API output does not depend on the database (found by CI on PostgreSQL)."""
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from app.database.types import ExactDecimal
+
+    t = ExactDecimal(38, 18)
+    padded = Decimal("0.000048174413888600")
+    for dialect, raw in ((postgresql.dialect(), padded), (sqlite.dialect(), "0.0000481744138886")):
+        got = t.process_result_value(raw, dialect)
+        assert got == padded and format(got, "f") == "0.0000481744138886"
+    assert format(t.process_result_value(Decimal("100.000000000000000000"), postgresql.dialect()), "f") == "100"
