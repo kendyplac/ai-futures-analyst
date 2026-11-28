@@ -144,7 +144,13 @@ class Settings(BaseSettings):
     derivatives_freshness_liquidations_seconds: int = 300  # max silence of the liquidation stream
     derivatives_liquidations_min_coverage: float = 0.9  # below this share of a window: PARTIAL
     derivatives_snapshot_min_interval_seconds: int = 300  # store at most one snapshot per series and interval
-    derivatives_retention_days: int = 0  # 0 = keep all history (no deletion exists in Stage 7.0)
+    # An exchange interval (e.g. a 1H bucket) is stored as FINAL only when received at least this long
+    # after its end; before that it stays provisional and can still be replaced. A conservative safety
+    # margin, NOT a measured exchange delay.
+    derivatives_interval_finality_grace_seconds: int = 300
+    # RESERVED for a future stage: no retention / deletion exists yet, so only 0 (keep all history) is
+    # accepted - a non-zero value would suggest a cleanup that does not happen.
+    derivatives_retention_days: int = 0
 
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
@@ -381,7 +387,10 @@ class Settings(BaseSettings):
              "derivatives_liquidations_min_coverage must be 0..1"),
             (60 <= self.derivatives_snapshot_min_interval_seconds <= 86400,
              "derivatives_snapshot_min_interval_seconds must be 60..86400"),
-            (0 <= self.derivatives_retention_days <= 3650, "derivatives_retention_days must be 0..3650"),
+            (1 <= self.derivatives_interval_finality_grace_seconds <= 86400,
+             "derivatives_interval_finality_grace_seconds must be 1..86400"),
+            (self.derivatives_retention_days == 0,
+             "derivatives_retention_days is reserved for a future stage (no deletion is implemented); only 0 is accepted"),
         ]
 
     @field_validator("okx_rate_limit_requests_per_2s")

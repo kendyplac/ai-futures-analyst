@@ -23,6 +23,9 @@ class Dataset:
     key: tuple[str, ...]  # natural key = the table's unique constraint
     filters: frozenset[str]  # equality filters callers may use
     units: dict[str, str]  # numeric column -> unit (and where its currency lives)
+    # Filters every read MUST give, because rows that differ in them are different measurements
+    # (e.g. a funding estimate vs a settled rate). Without them a "latest" value would be arbitrary.
+    required_filters: tuple[str, ...] = ()
 
 
 DATASETS: dict[str, Dataset] = {
@@ -30,6 +33,7 @@ DATASETS: dict[str, Dataset] = {
         "funding", DerivativeFundingRate, FundingRateRecord,
         key=("exchange", "symbol", "kind", "funding_time", "slot_time"),
         filters=frozenset({"kind", "source", "period_seconds"}),
+        required_filters=("kind",),
         units={"rate": "fraction per funding interval (not percent)",
                "realized_rate": "fraction per funding interval (not percent)",
                "interval_seconds": "seconds"},
@@ -38,6 +42,7 @@ DATASETS: dict[str, Dataset] = {
         "open_interest", DerivativeOpenInterest, OpenInterestRecord,
         key=("exchange", "symbol", "source", "period_seconds", "slot_time"),
         filters=frozenset({"source", "period_seconds"}),
+        required_filters=("source", "period_seconds"),
         units={"oi_contracts": "contracts", "oi_coin": "coin, currency in oi_coin_ccy",
                "oi_usd": "USD notional, currency in oi_usd_ccy"},
     ),
@@ -45,6 +50,7 @@ DATASETS: dict[str, Dataset] = {
         "long_short", DerivativeLongShortRatio, LongShortRatioRecord,
         key=("exchange", "scope", "symbol", "metric", "source", "period_seconds", "slot_time"),
         filters=frozenset({"scope", "metric", "source", "period_seconds"}),
+        required_filters=("scope", "metric", "period_seconds"),
         units={"ratio": "dimensionless ratio (not percent)"},
     ),
     "liquidations": Dataset(

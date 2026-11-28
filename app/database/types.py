@@ -32,13 +32,41 @@ class UTCDateTime(TypeDecorator):
         return value.astimezone(UTC)
 
 
+def fit_decimal(value, precision: int, scale: int) -> Decimal:
+    """Check that ``value`` fits NUMERIC(precision, scale) WITHOUT rounding and return its canonical
+    form (trailing zeros removed; numerically identical). Uses only the digit tuple of the Decimal -
+    no Decimal context, so nothing can be rounded on the way. ValueError / TypeError otherwise."""
+    if isinstance(value, (bool, float)):
+        raise TypeError("exact decimals accept Decimal, int or numeric strings, not float/bool")
+    number = value if isinstance(value, Decimal) else Decimal(str(value))  # exact for int / str
+    if not number.is_finite():
+        raise ValueError("non-finite decimal is not allowed")
+    sign, digits, exponent = number.as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:  # exact: 1.2300 -> 1.23, 100 -> 1E+2
+        digits.pop()
+        exponent += 1
+    if digits == [0]:
+        return Decimal(0)  # 0, -0, 0.000 are all the same number
+    decimals = max(0, -exponent)
+    int_digits = max(0, len(digits) + exponent)  # digits before the decimal point
+    if decimals > scale or int_digits > precision - scale:
+        raise ValueError(f"{number} does not fit NUMERIC({precision}, {scale}) without rounding")
+    return Decimal((sign, tuple(digits), exponent))
+
+
 class ExactDecimal(TypeDecorator):
     """Exact decimals on every backend (Stage 7 derivatives tables).
 
-    PostgreSQL: ``NUMERIC(precision, scale)``. SQLite (tests only) has no exact decimal type and
-    would silently round to a 64-bit float (~15 significant digits), so values are stored there as
-    canonical decimal strings instead. Floats, NaN and infinities are rejected on write: a value
-    must arrive as ``Decimal``, ``int`` or a numeric string.
+    PostgreSQL: ``NUMERIC(precision, scale)`` - the production database. SQLite (tests only) has no
+    exact decimal type and would round to a 64-bit float, so values are stored there as canonical
+    decimal strings. Floats, NaN and infinities are rejected; a value that does not fit
+    NUMERIC(precision, scale) exactly is rejected, never rounded (see fit_decimal).
+
+    SQLite caveat: because the stored value is TEXT, SQL ``ORDER BY`` / ``<`` / ``>`` on these
+    columns compare strings, not numbers, on SQLite. Only equality (unique keys, canonical strings)
+    and the sign CHECK constraints (text comparison against 0) are reliable there. Never sort or
+    range-filter ExactDecimal columns in SQL; the derivatives repository orders by time and id only.
     """
 
     impl = Numeric
@@ -56,21 +84,10 @@ class ExactDecimal(TypeDecorator):
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
-        if isinstance(value, (bool, float)):
-            raise TypeError("ExactDecimal accepts Decimal, int or numeric strings, not float/bool")
-        number = Decimal(str(value)) if not isinstance(value, Decimal) else value
-        if not number.is_finite():
-            raise ValueError("non-finite decimal is not allowed")
-        canonical = number.normalize() if number != 0 else Decimal(0)
-        exponent = canonical.as_tuple().exponent
-        decimals = max(0, -exponent)
-        int_digits = len(canonical.as_tuple().digits) + exponent  # digits before the decimal point
-        if decimals > self.scale or max(int_digits, 0) > self.precision - self.scale:
-            # Never round silently: the database would otherwise store a different number.
-            raise ValueError(f"{number} does not fit NUMERIC({self.precision}, {self.scale})")
+        canonical = fit_decimal(value, self.precision, self.scale)
         if dialect.name == "sqlite":
-            return format(canonical, "f")  # canonical: 0.010 and 0.01 are the same key
-        return number
+            return format(canonical, "f")  # no precision given -> no rounding; 0.010 and 0.01 -> "0.01"
+        return canonical  # fits the scale exactly, so PostgreSQL stores it without rounding
 
     def process_result_value(self, value, dialect):
         if value is None:

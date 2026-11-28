@@ -7,7 +7,10 @@ Timing
 * ``available_at`` from when the value may be used in analysis:
     - point record (snapshot, event): ``event_time`` - the exchange published it then;
     - FINAL interval record: no earlier than ``period_end`` - an interval's value is only known
-      once the interval is over (e.g. an OKX 1H bucket labelled 10:00 holds the 10:55 snapshot);
+      once the interval is over (e.g. an OKX 1H bucket labelled 10:00 holds the 10:55 snapshot).
+      ``Timing.interval`` only calls a bucket final once it was received at least
+      ``finality_grace`` AFTER period_end (AFA_DERIVATIVES_INTERVAL_FINALITY_GRACE_SECONDS): the
+      exchange may still update a bucket shortly after its end, and final rows are immutable;
     - PROVISIONAL interval record (interval still open): ``received_at``; such rows are replaced
       by the final value later and are excluded from analysis unless explicitly requested.
 * ``received_at``  when this bot received the data (for "what did the bot actually know").
@@ -24,13 +27,18 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, ClassVar
 
-from app.derivatives.units import ContractSize, Quantity, Unit, UnitError, contracts_to_size_ccy
+from app.derivatives.units import ContractSize, Quantity, Unit, UnitError, contracts_to_size_ccy, exact_mul
 
 MAX_CLOCK_SKEW = timedelta(minutes=5)  # tolerated difference between the exchange's and our clock
 
 
 class TimingError(ValueError):
     """Inconsistent or non-UTC timestamps."""
+
+
+def finality_grace(settings: Any) -> timedelta:
+    """The configured safety margin after period_end before an interval may be final."""
+    return timedelta(seconds=settings.derivatives_interval_finality_grace_seconds)
 
 
 def as_utc(value: datetime, what: str) -> datetime:
@@ -84,12 +92,16 @@ class Timing:
 
     @classmethod
     def interval(cls, period_start: datetime, period_end: datetime, received_at: datetime, *,
-                 event_time: datetime | None = None) -> "Timing":
-        """An aggregated interval. Final once ``received_at >= period_end`` (available from
-        period_end), otherwise provisional (available from received_at, replaced later)."""
+                 finality_grace: timedelta, event_time: datetime | None = None) -> "Timing":
+        """An aggregated interval. Final only once ``received_at >= period_end + finality_grace``
+        (then available from period_end); otherwise provisional (available from received_at,
+        replaced later) - including right after period_end, while the exchange may still update it.
+        ``finality_grace`` is required and > 0: there is no implicit default."""
+        if not isinstance(finality_grace, timedelta) or finality_grace <= timedelta(0):
+            raise TimingError("finality_grace must be a positive timedelta")
         start, end, recv = as_utc(period_start, "period_start"), as_utc(period_end, "period_end"), \
             as_utc(received_at, "received_at")
-        final = recv >= end
+        final = recv >= end + finality_grace
         event = as_utc(event_time, "event_time") if event_time is not None else (end if final else max(start, min(recv, end)))
         return cls(event_time=event, available_at=end if final else recv, received_at=recv, is_final=final,
                    period_start=start, period_end=end)
@@ -288,7 +300,8 @@ class LiquidationRecord(_Record):
         coin_size = converted if converted is not None and converted.unit is Unit.COIN else None
         return {**self.base_columns(), "liquidated_side": self.liquidated_side.value,
                 "pos_side": self.pos_side, "order_side": self.order_side, "size_contracts": self.size.value,
-                "contract_value": self.contract_size.value * self.contract_size.multiplier if self.contract_size else None,
+                "contract_value": exact_mul(self.contract_size.value, self.contract_size.multiplier)
+                if self.contract_size else None,
                 "contract_value_ccy": self.contract_size.currency if self.contract_size else None,
                 "size_coin": coin_size.value if coin_size else None,
                 "size_coin_ccy": coin_size.currency if coin_size else None,

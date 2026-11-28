@@ -40,13 +40,22 @@ Rules (enforced by `Timing`, all timestamps UTC, naive datetimes rejected):
 * a **final** interval value is available no earlier than `period_end`. Reason, verified on OKX
   data: a 1H bucket labelled 10:00 holds the snapshot of about 10:55, and while the hour is still
   running it already contains the latest value - using it at 10:00 would be lookahead;
+* `Timing.interval(..., finality_grace=...)` calls a bucket final only when it was received at
+  least `AFA_DERIVATIVES_INTERVAL_FINALITY_GRACE_SECONDS` (default 300 s) after `period_end`; until
+  then it stays provisional and can be replaced. The grace is a configurable safety margin, not a
+  measured exchange delay (final rows are immutable, so finalising too early would be permanent);
 * a **provisional** (still open) interval is available only from `received_at`, is replaced later
   by its final version and is excluded from reads unless explicitly requested;
 * `event_time <= available_at <= received_at` (5 min clock-skew tolerance).
 
 Reads (`DerivativesRepository.query/latest`) require `as_of` and return only rows with
-`available_at <= as_of` - or, with `knowledge=RECEIVED`, `received_at <= as_of` ("what the bot
-actually had"). Missing values stay missing: no zero, no interpolation, no forward fill.
+`available_at <= as_of`; with `knowledge=RECEIVED` ("what the bot actually had") **both**
+`received_at <= as_of` and `available_at <= as_of` must hold, so a clock-skewed value is never
+returned early. Each dataset has required filters, because rows that differ in them are different
+measurements: funding `kind`; open interest `source` + `period_seconds`; long/short `scope` +
+`metric` + `period_seconds`. A read without them is rejected as ambiguous. Missing values stay
+missing: no zero, no interpolation, no forward fill. `coverage()` returns intervals as known at
+`as_of` (last_seen_at capped at as_of; an interval that ended later is returned as still open).
 
 ## Units
 
@@ -69,9 +78,18 @@ actually had"). Missing values stay missing: no zero, no interpolation, no forwa
   percent is `None` when the old value is 0.
 * Funding rates apply per funding interval (OKX: 8 h, 4 h or 1 h, may change); `PeriodRate.rescaled`
   gives an explicitly labelled, non-compounded equivalent for comparisons.
+* Exact operations (add, subtract, contract/notional conversions, fraction <-> percent) run in a
+  local Decimal context with the Inexact trap: exact result or `UnitError`, never rounding by the
+  global 28-digit context. Division-based values (percent change, `ratio_of`, `PeriodRate.rescaled`)
+  can be non-terminating and are rounded to 50 significant digits (documented, not exact).
 * Numbers are `Decimal` end to end. `ExactDecimal` columns are `NUMERIC(38, 18)` on PostgreSQL;
-  SQLite (tests) stores canonical strings because it has no exact decimal type. A value that does
-  not fit is rejected, never rounded silently.
+  SQLite (tests) stores canonical strings because it has no exact decimal type. `fit_decimal` checks
+  precision and scale from the digit tuple (no Decimal context): a value that does not fit is
+  rejected, never rounded.
+* **SQLite caveat:** string storage means SQL `ORDER BY`, `<` and `>` on ExactDecimal columns compare
+  text, not numbers, on SQLite. Only equality (unique keys) and the sign CHECK constraints are
+  reliable there. The repository orders by `slot_time`, `id` only (tested); new code must never sort
+  or range-filter numeric columns in SQL. PostgreSQL is the production database.
 
 ## Tables (migration 0005)
 
@@ -83,9 +101,15 @@ actually had"). Missing values stay missing: no zero, no interpolation, no forwa
 | `derivative_liquidations` | exchange, symbol, slot_time, liquidated_side, size_contracts, bankruptcy_price | source not in the key: the same event via WebSocket and REST is stored once |
 | `derivative_coverage_intervals` | exchange, dataset, scope, source, started_at | when a collector was really receiving; an open interval counts only up to `last_seen_at` |
 
-Each table has an index on (exchange, symbol, available_at). Final rows are immutable; a different
-value for a final key is counted as a conflict and not written. Provisional rows are replaced by
-newer or final versions. No candle data is duplicated.
+Each table has an index on (exchange, symbol, available_at). Writes: one `save()` call is one
+transaction (all rows or none; every ExactDecimal value is checked before any database work); the
+write is an atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE stored.is_final IS FALSE AND
+(incoming.is_final OR incoming.received_at > stored.received_at)`, so a final row is never
+overwritten and a provisional row is always replaced by a newer or final version - even when another
+writer inserted it a moment earlier. `SaveResult` is derived from the stored state afterwards:
+inserted, updated, skipped_duplicates, skipped_stale (an older provisional, also one arriving after
+the final; expected, logged at debug level) and conflicts (a different final value; not written,
+logged as a warning). No candle data is duplicated.
 
 ## Freshness
 
@@ -114,16 +138,17 @@ counts beyond `last_seen_at` or `as_of`.
 | `FRESHNESS_FUNDING_SECONDS` / `_OPEN_INTEREST_` / `_LONG_SHORT_` / `_LIQUIDATIONS_` | 1800 / 900 / 7200 / 300 | per-metric max age |
 | `LIQUIDATIONS_MIN_COVERAGE` | 0.9 | below this share of a window: PARTIAL |
 | `SNAPSHOT_MIN_INTERVAL_SECONDS` | 300 | at most one stored snapshot per series and interval |
-| `RETENTION_DAYS` | 0 | 0 = keep all history (no deletion exists) |
+| `INTERVAL_FINALITY_GRACE_SECONDS` | 300 | an interval is final only when received this long after its end (1..86400) |
+| `RETENTION_DAYS` | 0 | **reserved for a future stage, no effect**: no deletion exists, so only 0 (keep all history) is accepted |
 
 ## Limitations of the foundation
 
-* The repository checks existing keys before inserting; under concurrent writers the unique
-  constraint plus `ON CONFLICT DO NOTHING` prevent duplicates, but a lost race is counted as a
-  skip rather than re-evaluated.
+* Under concurrent writers the stored state is always correct (atomic conditional upsert), but
+  when another writer inserted the same key between this call's check and its write, this call's
+  version is reported as `inserted` although it technically replaced that concurrent row.
 * An `as_of` query between a provisional and its final version does not see that slot (the
   provisional row was replaced): missing, not leaked.
-* Values with more than 18 decimals or 20 integer digits are rejected; collectors (7.1+) must
-  decide explicitly how to handle such exchange values.
+* Values with more than 18 decimals or 20 integer digits are rejected (the whole save() call fails);
+  collectors (7.1+) must decide explicitly how to handle such exchange values.
 * Liquidations have no unique id at OKX; two genuinely distinct events with identical time, side,
   size and price would be stored once.

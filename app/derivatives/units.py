@@ -16,11 +16,17 @@ Rules enforced here (UnitError otherwise):
 * no multiplication of quantities: conversions are explicit functions that state their inputs;
 * values are Decimal; floats, NaN and infinities are rejected (``parse_decimal``);
 * nothing is assumed: a missing contract size or a price in another currency is an error,
-  never a default of 1.
+  never a default of 1;
+* EXACT operations (add, subtract, contract and notional conversions, fraction <-> percent) run in
+  a local Decimal context with ample precision and the Inexact trap: they either give the exact
+  result or raise UnitError - the global 28-digit context can never round them silently;
+* DIVISION-based results (percent change, ratio_of, PeriodRate.rescaled) can be non-terminating
+  (1/3); they are computed with 50 significant digits and documented as rounded, not exact.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext
 from enum import StrEnum
 from typing import Any
 
@@ -41,6 +47,38 @@ class Unit(StrEnum):
 
 _NEEDS_CURRENCY = {Unit.COIN, Unit.USD_NOTIONAL, Unit.PRICE}
 USD_LIKE = frozenset({"USD", "USDT", "USDC"})  # quoted currencies a USD notional may be expressed in
+
+
+_EXACT = Context(prec=1000, traps=[Inexact, InvalidOperation, Overflow, DivisionByZero])
+_ROUNDED = Context(prec=50, traps=[InvalidOperation, Overflow, DivisionByZero])
+ROUNDED_DIGITS = 50  # significant digits of division-based (non-exact) results
+
+
+def exact(compute: Callable[[], Decimal], what: str = "result") -> Decimal:
+    """Evaluate ``compute`` with exact Decimal arithmetic; UnitError instead of any rounding."""
+    try:
+        with localcontext(_EXACT):
+            return +compute()
+    except Inexact:
+        raise UnitError(f"{what} cannot be represented exactly") from None
+    except (InvalidOperation, Overflow, DivisionByZero) as exc:
+        raise UnitError(f"{what}: {type(exc).__name__}") from None
+
+
+def exact_mul(*values: Decimal) -> Decimal:
+    def run() -> Decimal:
+        out = Decimal(1)
+        for v in values:
+            out *= v
+        return out
+
+    return exact(run, "product")
+
+
+def rounded(compute: Callable[[], Decimal]) -> Decimal:
+    """Evaluate a division-based value with ROUNDED_DIGITS significant digits (documented rounding)."""
+    with localcontext(_ROUNDED):
+        return +compute()
 
 
 def parse_decimal(value: Any, what: str = "value") -> Decimal:
@@ -97,11 +135,11 @@ class Quantity:
 
     def __add__(self, other: Any) -> "Quantity":
         o = self._same(other, "add")
-        return Quantity(self.value + o.value, self.unit, self.currency, self.per)
+        return Quantity(exact(lambda: self.value + o.value, "sum"), self.unit, self.currency, self.per)
 
     def __sub__(self, other: Any) -> "Quantity":
         o = self._same(other, "subtract")
-        return Quantity(self.value - o.value, self.unit, self.currency, self.per)
+        return Quantity(exact(lambda: self.value - o.value, "difference"), self.unit, self.currency, self.per)
 
     def __mul__(self, other: Any):
         raise UnitError("quantities are never multiplied implicitly; use an explicit conversion")
@@ -170,12 +208,12 @@ def ratio(value: Any) -> Quantity:
 
 def fraction_to_percent(q: Quantity) -> Quantity:
     _expect(q, Unit.FRACTION)
-    return percent(q.value * 100)
+    return percent(exact_mul(q.value, Decimal(100)))
 
 
 def percent_to_fraction(q: Quantity) -> Quantity:
     _expect(q, Unit.PERCENT)
-    return fraction(q.value / 100)
+    return fraction(exact(lambda: q.value / 100, "percent / 100"))  # always terminates
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +243,7 @@ def contracts_to_size_ccy(q: Quantity, size: ContractSize) -> Quantity:
     """Contracts -> the contract-value currency: a COIN amount for linear contracts (ctValCcy =
     the base coin) or a USD notional for inverse contracts (ctValCcy = USD)."""
     _expect(q, Unit.CONTRACTS)
-    amount = q.value * size.value * size.multiplier
+    amount = exact_mul(q.value, size.value, size.multiplier)
     if size.currency in USD_LIKE:
         return usd_notional(amount, size.currency)
     return coin(amount, size.currency)
@@ -218,23 +256,23 @@ def coin_to_notional(amount: Quantity, px: Quantity) -> Quantity:
     _expect(px, Unit.PRICE)
     if px.per != amount.currency:
         raise UnitError(f"price is per {px.per}, amount is in {amount.currency}")
-    return usd_notional(amount.value * px.value, px.currency)  # rejects non-USD quote currencies
+    return usd_notional(exact_mul(amount.value, px.value), px.currency)  # rejects non-USD quote currencies
 
 
 def ratio_of(numerator: Quantity, denominator: Quantity) -> Quantity | None:
-    """numerator / denominator of the SAME dimension -> RATIO; None when the denominator is 0
-    (undefined, never infinity or zero)."""
+    """numerator / denominator of the SAME dimension -> RATIO (ROUNDED_DIGITS significant digits);
+    None when the denominator is 0 (undefined, never infinity or zero)."""
     if numerator.dimension != denominator.dimension:
         raise UnitError(f"ratio of {numerator.describe()} and {denominator.describe()}")
     if denominator.value == 0:
         return None
-    return Quantity(numerator.value / denominator.value, Unit.RATIO)  # may be negative for signed inputs
+    return Quantity(rounded(lambda: numerator.value / denominator.value), Unit.RATIO)  # may be negative
 
 
 @dataclass(frozen=True, slots=True)
 class Change:
-    """Change between two values of the same dimension: absolute (same unit) and relative.
-    ``percent`` is None when the old value is 0 (undefined), never infinity."""
+    """Change between two values of the same dimension: absolute (same unit, exact) and relative
+    (ROUNDED_DIGITS significant digits). ``percent`` is None when the old value is 0 (undefined)."""
 
     absolute: Quantity
     percent: Quantity | None
@@ -242,7 +280,7 @@ class Change:
 
 def change(old: Quantity, new: Quantity) -> Change:
     delta = new - old  # raises on a unit / currency mix-up
-    pct = None if old.value == 0 else percent((new.value - old.value) / abs(old.value) * 100)
+    pct = None if old.value == 0 else percent(rounded(lambda: delta.value * 100 / abs(old.value)))
     return Change(delta, pct)
 
 
@@ -260,11 +298,12 @@ class PeriodRate:
 
     def rescaled(self, target_seconds: int) -> "PeriodRate":
         """Simple (non-compounded) rescaling, e.g. a 4 h rate x 2 = 8 h equivalent. Labelled as
-        an equivalent: it is NOT what was actually charged per target period."""
+        an equivalent: it is NOT what was actually charged per target period. Division-based:
+        ROUNDED_DIGITS significant digits."""
         if not isinstance(target_seconds, int) or target_seconds <= 0:
             raise UnitError("target_seconds must be a positive integer")
-        factor = Decimal(target_seconds) / Decimal(self.period_seconds)
-        return PeriodRate(fraction(self.rate.value * factor), target_seconds)
+        value = rounded(lambda: self.rate.value * target_seconds / self.period_seconds)
+        return PeriodRate(fraction(value), target_seconds)
 
 
 def _expect(q: Quantity, unit: Unit) -> None:

@@ -12,6 +12,7 @@ Age is measured from the value's ``event_time`` (market time) to ``as_of``. A va
 it raises instead of being silently accepted.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -52,10 +53,17 @@ def assess(*, as_of: datetime, max_age_seconds: float, latest_event_time: dateti
            coverage: float | None = None, min_coverage: float | None = None,
            expected_items: int | None = None, present_items: int | None = None) -> Freshness:
     as_of = as_utc(as_of, "as_of")
-    if max_age_seconds <= 0:
-        raise ValueError("max_age_seconds must be > 0")
-    if coverage is not None and not 0.0 <= coverage <= 1.0:
-        raise ValueError("coverage must be within 0..1")
+    _finite_number(max_age_seconds, "max_age_seconds")
+    if max_age_seconds < 0:
+        raise ValueError("max_age_seconds must be >= 0")
+    for name, value in (("coverage", coverage), ("min_coverage", min_coverage)):
+        if value is not None:
+            _finite_number(value, name)
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be within 0..1")
+    for name, value in (("expected_items", expected_items), ("present_items", present_items)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError(f"{name} must be a non-negative integer")
     base = {"as_of": as_of, "max_age_seconds": max_age_seconds, "coverage": coverage}
     if not supported:
         return Freshness(FreshnessStatus.UNSUPPORTED, reason="metric not offered for this instrument/exchange", **base)
@@ -76,6 +84,12 @@ def assess(*, as_of: datetime, max_age_seconds: float, latest_event_time: dateti
     if expected_items is not None and (present_items is None or present_items < expected_items):
         return Freshness(FreshnessStatus.PARTIAL, reason=f"{present_items or 0} of {expected_items} items present", **full)
     return Freshness(FreshnessStatus.OK, **full)
+
+
+def _finite_number(value, name: str) -> None:
+    """Real, finite number (bool, NaN and +-inf rejected): an invalid threshold can never yield OK."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
 
 
 def coverage_fraction(intervals: list[CoverageInterval], start: datetime, end: datetime, as_of: datetime) -> float:

@@ -38,6 +38,10 @@ from app.derivatives.units import ContractSize, UnitError, coin, contracts, frac
 
 T0 = datetime(2026, 11, 28, 8, 0, tzinfo=UTC)
 H = timedelta(hours=1)
+GRACE = timedelta(minutes=5)  # test value of AFA_DERIVATIVES_INTERVAL_FINALITY_GRACE_SECONDS
+SNAP = {"source": "okx_rest_snapshot", "period_seconds": 0}
+BUCKET = {"source": "okx_rubik_1h", "period_seconds": 3600}
+SETTLED = {"kind": "settled"}
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -49,7 +53,7 @@ def oi_snapshot(minute: int, oi: str = "3220104.83000001492", *, source="okx_res
 
 
 def oi_bucket(start: datetime, received: datetime, oi: str = "100"):
-    return OpenInterestRecord("okx", "BTC-USDT-SWAP", "okx_rubik_1h", Timing.interval(start, start + H, received),
+    return OpenInterestRecord("okx", "BTC-USDT-SWAP", "okx_rubik_1h", Timing.interval(start, start + H, received, finality_grace=GRACE),
                               oi_contracts=contracts(oi))
 
 
@@ -76,14 +80,14 @@ def test_point_timing_is_available_from_its_event_time():
 
 
 def test_closed_interval_is_final_and_available_only_at_its_end():
-    t = Timing.interval(T0, T0 + H, T0 + 2 * H)
+    t = Timing.interval(T0, T0 + H, T0 + 2 * H, finality_grace=GRACE)
     assert t.is_final and t.available_at == T0 + H and t.slot_time == T0 and t.period_seconds == 3600
 
 
 def test_open_interval_is_provisional_and_available_from_received_at():
     """OKX labels a 1H bucket with its START but fills it with later snapshots: at 08:10 the
     08:00 bucket already holds the 08:10 value. It must never be treated as known at 08:00."""
-    t = Timing.interval(T0, T0 + H, T0 + timedelta(minutes=10))
+    t = Timing.interval(T0, T0 + H, T0 + timedelta(minutes=10), finality_grace=GRACE)
     assert not t.is_final and t.available_at == T0 + timedelta(minutes=10) and t.event_time == t.available_at
 
 
@@ -153,7 +157,7 @@ def test_batch_insert_and_idempotent_repeat(engine):
     assert first.inserted == 20 and first.updated == 0
     again = repo.save(batch)
     assert again.inserted == 0 and again.skipped_duplicates == 20 and again.conflicts == 0
-    rows = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 3 * H)
+    rows = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 3 * H, filters=SNAP)
     assert len(rows) == 20 and rows[0].slot_time == T0
 
 
@@ -171,7 +175,7 @@ def test_final_rows_are_immutable_and_conflicts_are_counted(engine):
     repo.save([settled(T0)])
     res = repo.save([settled(T0, rate="0.0009")])  # a different value for an already final key
     assert res.conflicts == 1 and res.inserted == res.updated == 0
-    [row] = repo.query("funding", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 2 * H)
+    [row] = repo.query("funding", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 2 * H, filters=SETTLED)
     assert row.rate == Decimal("0.0000361273158726")  # the first final value is kept
 
 
@@ -179,49 +183,55 @@ def test_provisional_bucket_is_replaced_by_newer_and_final_versions(engine):
     repo = DerivativesRepository(engine)
     assert repo.save([oi_bucket(T0, T0 + timedelta(minutes=10), "100")]).inserted == 1
     assert repo.save([oi_bucket(T0, T0 + timedelta(minutes=20), "110")]).updated == 1
-    assert repo.save([oi_bucket(T0, T0 + timedelta(minutes=15), "105")]).skipped_duplicates == 1  # older provisional
-    assert repo.save([oi_bucket(T0, T0 + H + timedelta(minutes=2), "120")]).updated == 1  # final
-    assert repo.save([oi_bucket(T0, T0 + timedelta(minutes=30), "999")]).conflicts == 1  # provisional after final
-    rows = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 3 * H)
+    assert repo.save([oi_bucket(T0, T0 + timedelta(minutes=15), "105")]).skipped_stale == 1  # older provisional
+    assert repo.save([oi_bucket(T0, T0 + H + timedelta(minutes=2), "118")]).updated == 1  # after end, inside grace
+    assert repo.save([oi_bucket(T0, T0 + H + GRACE, "120")]).updated == 1  # final
+    late = repo.save([oi_bucket(T0, T0 + timedelta(minutes=30), "999")])  # provisional after final: stale, no conflict
+    assert late.skipped_stale == 1 and late.conflicts == 0
+    rows = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 3 * H, filters=BUCKET)
     assert len(rows) == 1 and rows[0].is_final and rows[0].oi_contracts == Decimal("120")
 
 
 def test_available_at_filter_prevents_lookahead(engine):
     repo = DerivativesRepository(engine)
-    repo.save([oi_bucket(T0, T0 + 2 * H, "120"), oi_bucket(T0 + H, T0 + 2 * H, "130")])  # 08:00 and 09:00 buckets
+    # 08:00 and 09:00 buckets, both received (final) at 10:05 = after the 09:00 bucket's end + grace
+    repo.save([oi_bucket(T0, T0 + 2 * H + GRACE, "120"), oi_bucket(T0 + H, T0 + 2 * H + GRACE, "130")])
     q = lambda as_of, **kw: [r.oi_contracts for r in repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP",
-                                                                 as_of=as_of, **kw)]
+                                                                 as_of=as_of, filters=BUCKET, **kw)]
     assert q(T0 + timedelta(minutes=59)) == []  # 08:00 bucket not finished yet: invisible
     assert q(T0 + H) == [Decimal("120")]  # available exactly at its end
     assert q(T0 + 2 * H) == [Decimal("120"), Decimal("130")]
-    assert q(T0 + H + timedelta(minutes=30), knowledge=Knowledge.RECEIVED) == []  # the bot received both at 10:00
-    latest = repo.latest("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + H + timedelta(minutes=30))
+    assert q(T0 + H + timedelta(minutes=30), knowledge=Knowledge.RECEIVED) == []  # the bot received both at 10:05
+    assert q(T0 + 2 * H, knowledge=Knowledge.RECEIVED) == []
+    assert q(T0 + 2 * H + GRACE, knowledge=Knowledge.RECEIVED) == [Decimal("120"), Decimal("130")]
+    latest = repo.latest("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + H + timedelta(minutes=30),
+                         filters=BUCKET)
     assert latest.oi_contracts == Decimal("120")  # not the 09:00 bucket, which ends at 10:00
 
 
 def test_provisional_rows_are_excluded_unless_requested(engine):
     repo = DerivativesRepository(engine)
     repo.save([oi_bucket(T0, T0 + timedelta(minutes=10), "100")])
-    args = dict(exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + timedelta(minutes=30))
+    args = dict(exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + timedelta(minutes=30), filters=BUCKET)
     assert repo.query("open_interest", **args) == []
     [row] = repo.query("open_interest", include_provisional=True, **args)
     assert not row.is_final and row.available_at == T0 + timedelta(minutes=10)
     assert repo.query("open_interest", include_provisional=True, exchange="okx", symbol="BTC-USDT-SWAP",
-                      as_of=T0 + timedelta(minutes=5)) == []  # not yet received at 08:05
+                      as_of=T0 + timedelta(minutes=5), filters=BUCKET) == []  # not yet received at 08:05
 
 
 def test_time_range_filters_order_and_limits(engine):
     repo = DerivativesRepository(engine)
     repo.save([oi_snapshot(m) for m in (0, 5, 10, 15)] + [oi_snapshot(5, source="okx_ws")])
     base = dict(exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + H)
-    rows = repo.query("open_interest", start=T0 + timedelta(minutes=5), end=T0 + timedelta(minutes=15), **base)
-    assert [(r.slot_time.minute, r.source) for r in rows] == [(5, "okx_rest_snapshot"), (5, "okx_ws"), (10, "okx_rest_snapshot")]
-    ws = repo.query("open_interest", filters={"source": "okx_ws"}, **base)
+    rows = repo.query("open_interest", start=T0 + timedelta(minutes=5), end=T0 + timedelta(minutes=15), filters=SNAP, **base)
+    assert [(r.slot_time.minute, r.source) for r in rows] == [(5, "okx_rest_snapshot"), (10, "okx_rest_snapshot")]
+    ws = repo.query("open_interest", filters={"source": "okx_ws", "period_seconds": 0}, **base)
     assert len(ws) == 1
-    newest = repo.query("open_interest", newest_first=True, limit=2, **base)
+    newest = repo.query("open_interest", newest_first=True, limit=2, filters=SNAP, **base)
     assert [r.slot_time.minute for r in newest] == [15, 10]
     with pytest.raises(ValueError, match="not allowed"):  # filters come from an allowlist only
-        repo.query("open_interest", filters={"oi_usd; DROP TABLE x": 1}, **base)
+        repo.query("open_interest", filters={**SNAP, "oi_usd; DROP TABLE x": 1}, **base)
     with pytest.raises(ValueError):
         repo.query("unknown_dataset", **base)
     with pytest.raises(TimingError):  # as_of must be timezone-aware
@@ -231,7 +241,7 @@ def test_time_range_filters_order_and_limits(engine):
 def test_decimal_precision_and_utc_survive_the_database(engine):
     repo = DerivativesRepository(engine)
     repo.save([oi_snapshot(0)])
-    [row] = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + H)
+    [row] = repo.query("open_interest", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + H, filters=SNAP)
     assert row.oi_contracts == Decimal("3220104.83000001492")
     assert row.oi_usd == Decimal("1912355856.4404088606896") and row.oi_usd_ccy == "USD"
     assert row.oi_coin_ccy == "BTC" and row.event_time.tzinfo is not None and row.event_time.utcoffset() == timedelta(0)
@@ -249,13 +259,13 @@ def test_liquidations_dedupe_across_sources(engine):
 
 def test_long_short_metrics_are_stored_separately(engine):
     repo = DerivativesRepository(engine)
-    timing = Timing.interval(T0, T0 + H, T0 + 2 * H)
+    timing = Timing.interval(T0, T0 + H, T0 + 2 * H, finality_grace=GRACE)
     recs = [LongShortRatioRecord("okx", "BTC-USDT-SWAP", "okx_rubik", timing, metric=m, ratio=ratio(v))
             for m, v in (("accounts", "2.7079145198074162"), ("top_trader_accounts", "1.9972222222222222"),
                          ("top_trader_positions", "0.9046015203355529"))]
     assert repo.save(recs).inserted == 3
     pos = repo.query("long_short", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 2 * H,
-                     filters={"metric": "top_trader_positions"})
+                     filters={"metric": "top_trader_positions", "scope": "instrument", "period_seconds": 3600})
     assert [r.ratio for r in pos] == [Decimal("0.9046015203355529")]  # exact, as published (16 decimals)
 
 
