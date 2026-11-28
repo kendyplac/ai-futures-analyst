@@ -4,8 +4,8 @@ Public, read-only derivatives market data: funding rates, open interest, long/sh
 liquidations. No API keys, no orders, no signals.
 
 **Stage 7.0** added the time model, units, tables, repository, freshness and settings.
-**Stage 7.1** adds the funding-rate collector (below). Open interest (7.2), long/short (7.3) and
-liquidations (7.4) are not implemented yet. Nothing is scheduled; collection is manual and disabled
+**Stage 7.1** added the funding-rate collector, **Stage 7.2** the open-interest collector (both
+below). Long/short (7.3) and liquidations (7.4) are not implemented yet. Nothing is scheduled; collection is manual and disabled
 by default (`AFA_DERIVATIVES_ENABLED=false`).
 
 ## Stage 7.1 - funding-rate collector (OKX)
@@ -55,6 +55,95 @@ curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP?kind=settled&d
 * Freshness: estimates are STALE after `AFA_DERIVATIVES_FRESHNESS_FUNDING_SECONDS`; settled series
   after their own interval plus that threshold.
 
+## Stage 7.2 - open-interest collector (OKX)
+
+One-shot, manual, public data only (no keys); `AFA_DERIVATIVES_ENABLED=true` is required for the two
+collecting commands. Nothing is scheduled and nothing runs on import.
+
+```bash
+python -m app.derivatives oi-current [--symbols BTC-USDT-SWAP,ETH-USDT-SWAP]          # current snapshots
+python -m app.derivatives oi-backfill --symbols BTC-USDT-SWAP --period 1H --days 2    # exchange bars
+python -m app.derivatives oi-backfill --symbols BTC-USDT-SWAP --period 1Dutc --start 2026-11-01T00:00:00Z [--end ISO]
+python -m app.derivatives oi-latest --symbols BTC-USDT-SWAP [--timeframe snapshot|1H|1D|...]
+python -m app.derivatives oi-history --symbols BTC-USDT-SWAP --timeframe 1H [--days 7] [--rows 20] [--units contracts,coin,usd]
+python -m app.derivatives oi-analytics --symbols BTC-USDT-SWAP --timeframe 1H [--days 7] [--units ...] [--zscore 3]
+python -m app.derivatives oi-status --symbols BTC-USDT-SWAP [--timeframes snapshot,1H,1D]   # freshness
+curl 'http://127.0.0.1:8000/derivatives/open-interest/okx/BTC-USDT-SWAP?timeframe=1H&days=2&units=contracts,usd'
+```
+
+API `GET /derivatives/open-interest/{exchange}/{symbol}` (read-only): `timeframe` (`snapshot` or a
+bar size below), `days` (1..1500), `as_of` (with a timezone, not in the future; default now),
+`units` (subset of `contracts,coin,usd`), `limit` (1..2000 rows), `zscore` (> 0), and
+`include_provisional` (default false). Decimals are exact strings and times are UTC. A row is
+returned only when it was available at `as_of` (no lookahead). 422 for invalid input, 503 without a
+database.
+
+| Path | OKX endpoint | Requests | Stored as |
+|---|---|---|---|
+| current | `GET /api/v5/public/instruments?instType=SWAP`, `GET /api/v5/market/tickers?instType=SWAP` (only without `--symbols`), `GET /api/v5/public/open-interest?instType=SWAP` (all SWAPs in one response; limit 20 req / 2 s) | 2-3 per run, any number of instruments | snapshot: `source=okx_rest_open_interest`, `period_seconds=0`, event = available = the exchange `ts` |
+| history | `GET /api/v5/rubik/stat/contracts/open-interest-history?instId=..&period=..&end=..&limit=100` (rows `[ts, oi, oiCcy, oiUsd]`, newest first; `end` exclusive; max 100 rows; the latest 1,440 bars per period; limit 10 req / 2 s) | >= 1 per instrument and period (100 bars per page) + 1 instrument list | bar: `source=okx_rubik_oi_<period>`, `period_seconds`, period_start = `ts`, period_end = start + period |
+
+Bar sizes (`period`): `5m 15m 30m 1H 2H 4H` and, aligned to UTC+8 (the 1D bar starts at 16:00 UTC),
+`6H 12H 1D 2D 3D 5D 1W`, or aligned to UTC `6Hutc 12Hutc 1Dutc 2Dutc 3Dutc 5Dutc 1Wutc`. Each
+period is its own series (own source); `1D` and `1Dutc` are never mixed. `1M` and `3M` are
+documented by OKX but not supported here: calendar months have no fixed length. An unknown period
+is refused before any request; OKX itself answers `51000 Parameter period error`. Depth (verified
+2026-11-28): at most 1,440 bars per period (5m: 5 days, 1H: 60 days, 1D: ~4 years); documented
+start 2024-01-01 for 1D, early February 2024 for the others. A backfill start older than
+`AFA_DERIVATIVES_HISTORY_MAX_DAYS` or the 1,440-bar window is moved forward, and the report says so
+(`history_limit_note`).
+
+**Units are never mixed or converted into each other:**
+
+| Column | OKX field | Unit | Currency |
+|---|---|---|---|
+| `oi_contracts` | `oi` | CONTRACTS | - |
+| `oi_coin` | `oiCcy` | COIN | the contract's base coin, only for linear contracts whose `ctValCcy` is the base coin; otherwise not stored (`coin_unit_withheld`) |
+| `oi_usd` | `oiUsd` | USD_NOTIONAL | `USD`: the exchange's own value, stored as published (it also moves with the price) |
+
+A missing field stays `NULL` (never 0). A record with no value at all, a negative value, or a value
+that does not fit NUMERIC(38, 18) exactly is rejected on its own. Calculated values are never
+stored. The run report contains a labelled consistency check, `calculated_coin = oi x ctVal x ctMult`,
+with ctVal/ctMult/ctValCcy taken from the live instrument list, plus
+`deviation_percent = (calculated - oiCcy) / oiCcy x 100`. If the contract metadata are missing, no
+check is computed.
+
+* Instruments: active USDT-margined crypto perpetuals only. Inverse (`BTC-USD-SWAP`) and
+  equity/commodity swaps are reported as `not_eligible`. A selected instrument that is absent from
+  the response is reported as `missing`.
+* Finality (verified 2026-11-28): the newest bar is still open and already holds the latest value.
+  A bar is final only once it was received at least the finality grace
+  (`AFA_DERIVATIVES_INTERVAL_FINALITY_GRACE_SECONDS`) after its end. Only then is it available from
+  its `period_end`. A bar received earlier is stored as provisional (available from `received_at`).
+  It is hidden from reads and analytics unless asked for, and a later run replaces it with the final
+  bar (`updated`). Final bars are immutable: a different value is a `conflict`, not written.
+* Limits: as Stage 7.1 (shared `app/derivatives/collecting.py`). These are the request budget, a
+  shared backfill budget for all instruments, the circuit breaker, the job timeout (CancelToken) and
+  the shared adapter (rate limiter, retries with backoff, request timeout). Paging stops when the
+  oldest bar of a page is at or before `start`, or the page is empty
+  (`reached_history_start`). A page that is not older than its cursor is an error, so a misbehaving
+  cursor cannot loop forever. Each instrument's rows are saved atomically and idempotently. A
+  snapshot is stored at most once per `AFA_DERIVATIVES_SNAPSHOT_MIN_INTERVAL_SECONDS`.
+
+Analytics (`open_interest_analytics.py`; one series, each unit separately, final rows only):
+
+* `change(a -> b)`: `absolute = b - a`; `percent = (b - a) / a x 100`, only when `a > 0`, else `null`.
+* `change_from_previous`: the last two points. `regular` is true when their spacing equals the bar
+  period. `change_over_window`: the first to the last point of the selected window.
+* `min`, `max` (with their times) and `mean = sum / n`. Different coin currencies are never combined
+  (`MIXED_CURRENCY`).
+* `missing_bars`: `expected = (last_start - first_start) / period + 1`,
+  `missing = expected - present`, and the first missing bar starts.
+* `dynamics`: the number of up / down / flat steps between consecutive bars exactly one period apart.
+  Gaps are never bridged.
+* Anomalies: steps with `|z| >= zscore` (default 3), where `z = (step% - mean) / sample stdev` over
+  the window's steps. They need at least 10 steps and a non-zero spread. Snapshot series (irregular
+  spacing) get none.
+* Freshness: snapshots are STALE after `AFA_DERIVATIVES_FRESHNESS_OPEN_INTEREST_SECONDS`. Bar series
+  are STALE after that threshold plus one period plus the finality grace.
+* Division-based values carry 50 significant digits. Descriptive only: no signal, no forecast, no
+  bullish/bearish reading.
+
 ## Modules (`app/derivatives/`)
 
 | File | Responsibility |
@@ -63,7 +152,10 @@ curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP?kind=settled&d
 | `models.py` | `Timing` (time model) and validated records: funding, open interest, long/short, liquidation, coverage |
 | `funding.py` | Stage 7.1 funding collector (current + history) and `funding_view` (read side) |
 | `funding_analytics.py` | Descriptive funding statistics (pure functions) |
-| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`; CLI |
+| `open_interest.py` | Stage 7.2 open-interest collector (current + history) and `open_interest_view` (read side) |
+| `open_interest_analytics.py` | Descriptive open-interest analytics per unit (pure functions) |
+| `collecting.py` | Shared collector pieces: enable check, run limits (budget, circuit breaker), job timeout, instrument selection |
+| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...` and `GET /derivatives/open-interest/...`; CLI |
 | `schemas.py` | Dataset registry: table, natural key, allowed filters, unit of every numeric column |
 | `repository.py` | Idempotent batch upserts and point-in-time reads (`as_of` is mandatory); no network |
 | `freshness.py` | `OK / STALE / PARTIAL / NO_DATA / UNSUPPORTED`, coverage of a time window, per-metric thresholds |

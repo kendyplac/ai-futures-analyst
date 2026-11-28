@@ -1,4 +1,4 @@
-"""Read-only derivatives API (Stage 7.1: funding). Reads the database only - it never calls an
+"""Read-only derivatives API (Stage 7.1 funding, Stage 7.2 open interest). Reads the database only - it never calls an
 exchange and never starts a collector. Decimals are returned as strings (exact)."""
 
 import re
@@ -53,4 +53,72 @@ def funding(
     except SQLAlchemyError as exc:
         return _error(503, "database_error", f"derivatives tables unavailable ({type(exc).__name__}); "
                                              "are the migrations applied (alembic upgrade head)?")
+    return JSONResponse(content=exact_json(view))
+
+
+def oi_series(timeframe: str) -> tuple[str, int]:
+    """timeframe -> (source, period_seconds): 'snapshot' = current snapshots, else an OKX bar size."""
+    from app.derivatives.open_interest import SOURCE_CURRENT, history_source
+    from app.market_data.okx import OkxSwapAdapter
+
+    if timeframe == "snapshot":
+        return SOURCE_CURRENT, 0
+    if timeframe in OkxSwapAdapter.OI_HISTORY_PERIODS:
+        return history_source(timeframe), OkxSwapAdapter.OI_HISTORY_PERIODS[timeframe]
+    raise ValueError(f"timeframe must be 'snapshot' or one of {list(OkxSwapAdapter.OI_HISTORY_PERIODS)}")
+
+
+def parse_units(text: str) -> tuple[str, ...]:
+    from app.derivatives.open_interest_analytics import UNITS
+
+    units = tuple(dict.fromkeys(u.strip().lower() for u in text.split(",") if u.strip()))
+    if not units or any(u not in UNITS for u in units):
+        raise ValueError(f"units must be a comma-separated subset of {list(UNITS)}")
+    return units
+
+
+@router.get("/open-interest/{exchange}/{symbol}")
+def open_interest(
+    exchange: Annotated[Literal["okx"], Path()],
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{2,40}$")],
+    timeframe: Annotated[str, Query(max_length=8, description="'snapshot' or an OKX bar size, e.g. 1H, 1D, 1Dutc")] = "snapshot",
+    days: Annotated[int, Query(ge=1, le=1500)] = 7,
+    as_of: Annotated[datetime | None, Query(description="ISO time with timezone; default now; never in the future")] = None,
+    units: Annotated[str, Query(max_length=40)] = "contracts,coin,usd",
+    limit: Annotated[int, Query(ge=1, le=2000)] = 200,
+    zscore: Annotated[float, Query(gt=0, le=20)] = 3.0,
+    include_provisional: bool = False,
+    engine: Engine | None = Depends(get_engine),
+) -> Any:
+    """Stored open interest of one instrument and one series (snapshots or one bar size) as known at
+    ``as_of``: rows, descriptive analytics per unit, freshness. Not a signal."""
+    from app.derivatives.open_interest import open_interest_view
+
+    symbol = symbol.upper()
+    if not _USDT_SWAP.fullmatch(symbol):
+        return _error(422, "invalid_symbol", "symbol must be an OKX USDT perpetual, e.g. BTC-USDT-SWAP")
+    try:
+        source, period_seconds = oi_series(timeframe)
+        unit_list = parse_units(units)
+    except ValueError as exc:
+        return _error(422, "invalid_parameter", str(exc))
+    now = datetime.now(UTC)
+    if as_of is None:
+        as_of = now
+    elif as_of.tzinfo is None:
+        return _error(422, "invalid_as_of", "as_of needs a timezone, e.g. 2026-11-28T12:00:00Z")
+    elif as_of > now:
+        return _error(422, "invalid_as_of", "as_of cannot be in the future")
+    as_of = as_of.astimezone(UTC)
+    if engine is None:
+        return _error(503, "database_not_configured", "No database is configured.")
+    try:
+        view = open_interest_view(DerivativesRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
+                                  source=source, period_seconds=period_seconds, as_of=as_of,
+                                  start=as_of - timedelta(days=days), limit=limit, units=unit_list, zscore=zscore,
+                                  include_provisional=include_provisional)
+    except SQLAlchemyError as exc:
+        return _error(503, "database_error", f"derivatives tables unavailable ({type(exc).__name__}); "
+                                             "are the migrations applied (alembic upgrade head)?")
+    view["timeframe"] = timeframe
     return JSONResponse(content=exact_json(view))

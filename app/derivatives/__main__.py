@@ -1,12 +1,20 @@
-"""Derivatives CLI (Stage 7.1: funding). One-shot commands; nothing runs in the background.
+"""Derivatives CLI (Stage 7.1 funding, Stage 7.2 open interest). One-shot commands; nothing runs in
+the background.
 
     python -m app.derivatives funding-current [--symbols A,B]
     python -m app.derivatives funding-history --symbols A,B (--days N | --start ISO --end ISO)
     python -m app.derivatives funding-latest --symbols A,B [--kind settled|estimate] [--days 7] [--rows 5]
     python -m app.derivatives funding-status [--symbols A,B]
 
-``funding-current`` and ``funding-history`` call the OKX public API (no keys) and need
-AFA_DERIVATIVES_ENABLED=true; ``funding-latest`` and ``funding-status`` only read the database.
+    python -m app.derivatives oi-current [--symbols A,B]
+    python -m app.derivatives oi-backfill --symbols A,B --period 1H (--days N | --start ISO --end ISO)
+    python -m app.derivatives oi-latest --symbols A,B [--timeframe snapshot|1H|...]
+    python -m app.derivatives oi-history --symbols A,B [--timeframe 1H] [--days 7] [--rows 20] [--units contracts,coin,usd]
+    python -m app.derivatives oi-analytics --symbols A,B [--timeframe 1H] [--days 7] [--units ...] [--zscore 3]
+    python -m app.derivatives oi-status [--symbols A,B]
+
+``funding-current``, ``funding-history``, ``oi-current`` and ``oi-backfill`` call the OKX public API
+(no keys) and need AFA_DERIVATIVES_ENABLED=true; all other commands only read the database.
 """
 
 import argparse
@@ -19,9 +27,10 @@ from typing import Any
 
 from app.config import get_settings
 from app.core.logging import configure_logging
-from app.derivatives.api import exact_json
+from app.derivatives.api import exact_json, oi_series, parse_units
 from app.derivatives.funding import CollectorDisabled, FundingCollector, funding_view
 from app.derivatives.models import finality_grace
+from app.derivatives.open_interest import OpenInterestCollector, open_interest_view
 from app.derivatives.repository import DerivativesRepository
 
 
@@ -68,6 +77,27 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
     lat.add_argument("--rows", type=int, default=5)
     st = sub.add_parser("funding-status", help="collector configuration and data freshness (database only)")
     st.add_argument("--symbols")
+    oic = sub.add_parser("oi-current", help="store the current open interest (snapshots)")
+    oic.add_argument("--symbols", help="comma-separated; default: most liquid up to AFA_DERIVATIVES_MAX_SYMBOLS")
+    oib = sub.add_parser("oi-backfill", help="store open-interest bars of one period for a time range")
+    oib.add_argument("--symbols", required=True)
+    oib.add_argument("--period", required=True, help="OKX bar size, e.g. 5m, 1H, 4H, 1D (UTC+8), 1Dutc")
+    oirng = oib.add_mutually_exclusive_group(required=True)
+    oirng.add_argument("--days", type=int)
+    oirng.add_argument("--start", type=_iso)
+    oib.add_argument("--end", type=_iso)
+    for name, help_text in (("oi-latest", "latest stored open interest"), ("oi-history", "stored open-interest rows"),
+                            ("oi-analytics", "open-interest analytics")):
+        p = sub.add_parser(name, help=f"{help_text} (database only)")
+        p.add_argument("--symbols", required=True)
+        p.add_argument("--timeframe", default="snapshot" if name == "oi-latest" else "1H")
+        p.add_argument("--days", type=int, default=7)
+        p.add_argument("--rows", type=int, default=20)
+        p.add_argument("--units", default="contracts,coin,usd")
+        p.add_argument("--zscore", type=float, default=3.0)
+    ois = sub.add_parser("oi-status", help="open-interest data freshness (database only)")
+    ois.add_argument("--symbols")
+    ois.add_argument("--timeframes", default="snapshot,1H,1D")
     args = ap.parse_args(argv)
 
     settings = get_settings()
@@ -81,6 +111,9 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
         return 2
     repo = DerivativesRepository(engine, batch_size=settings.derivatives_batch_size)
     now = datetime.now(UTC)
+
+    if args.cmd.startswith("oi-"):
+        return _open_interest(args, settings, repo, now, adapter_factory)
 
     if args.cmd in ("funding-current", "funding-history"):
         if adapter_factory is None:
@@ -145,6 +178,90 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
             entry[kind] = {"freshness": view["freshness"], "stored_rows_in_window": view["summary"]["count"]}
         status["instruments"].append(entry)
     print(_dump(status))
+    return 0
+
+
+def _open_interest(args: argparse.Namespace, settings: Any, repo: DerivativesRepository, now: datetime,
+                   adapter_factory: Callable[[Any], Any] | None) -> int:
+    if args.cmd in ("oi-current", "oi-backfill"):
+        if adapter_factory is None:
+            from app.market_data.exchange import create_adapter
+
+            adapter_factory = lambda s: create_adapter(s, s.derivatives_exchange)  # noqa: E731
+        adapter = adapter_factory(settings)
+        try:
+            collector = OpenInterestCollector(settings, repo, adapter)
+            if args.cmd == "oi-current":
+                report = collector.collect_current(_symbols(args.symbols) or None)
+                ok = report.error is None and report.stopped is None
+            else:
+                if args.days is not None:
+                    if args.days < 1:
+                        print("--days must be >= 1", file=sys.stderr)
+                        return 2
+                    start, end = now - timedelta(days=args.days), now
+                else:
+                    start, end = args.start, args.end or now
+                report = collector.backfill(_symbols(args.symbols), args.period, start, end)
+                ok = all(r.error is None and r.stopped is None for r in report)
+        except CollectorDisabled as exc:
+            print(f"{exc}. Set AFA_DERIVATIVES_ENABLED=true to collect (public data only, no keys).", file=sys.stderr)
+            return 3
+        except ValueError as exc:
+            print(f"invalid request: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
+        print(_dump(report))
+        return 0 if ok else 1
+
+    if args.cmd == "oi-status":
+        out: dict[str, Any] = {"enabled": settings.derivatives_enabled, "scheduled_collection": False,
+                               "freshness_open_interest_seconds": settings.derivatives_freshness_open_interest_seconds,
+                               "bar_final_after_seconds": int(finality_grace(settings).total_seconds()),
+                               "instruments": []}
+        try:
+            timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip()]
+            series = {t: oi_series(t) for t in timeframes}
+        except ValueError as exc:
+            print(f"invalid request: {exc}", file=sys.stderr)
+            return 2
+        for symbol in _symbols(args.symbols):
+            entry: dict[str, Any] = {"symbol": symbol}
+            for t, (source, seconds) in series.items():
+                view = open_interest_view(repo, settings, exchange=settings.derivatives_exchange, symbol=symbol,
+                                          source=source, period_seconds=seconds, as_of=now,
+                                          start=now - timedelta(days=settings.derivatives_history_max_days), limit=1)
+                entry[t] = {"freshness": view["freshness"], "stored_rows_in_window": view["analytics"]["count"]}
+            out["instruments"].append(entry)
+        print(_dump(out))
+        return 0
+
+    try:
+        source, seconds = oi_series(args.timeframe)
+        units = parse_units(args.units)
+    except ValueError as exc:
+        print(f"invalid request: {exc}", file=sys.stderr)
+        return 2
+    if args.days < 1 or args.rows < 1:
+        print("--days and --rows must be >= 1", file=sys.stderr)
+        return 2
+    out_list = []
+    for symbol in _symbols(args.symbols):
+        view = open_interest_view(repo, settings, exchange=settings.derivatives_exchange, symbol=symbol, source=source,
+                                  period_seconds=seconds, as_of=now, start=now - timedelta(days=args.days),
+                                  limit=args.rows, units=units, zscore=args.zscore)
+        if args.cmd == "oi-latest":
+            view = {k: view[k] for k in ("symbol", "source", "period_seconds", "as_of", "freshness", "meaning")} | {
+                "latest": view["rows"][-1] if view["rows"] else None}
+        elif args.cmd == "oi-history":
+            view.pop("analytics")
+        else:
+            view.pop("rows")
+        out_list.append(view)
+    print(_dump(out_list))
     return 0
 
 

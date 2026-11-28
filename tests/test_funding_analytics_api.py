@@ -143,7 +143,8 @@ def test_api_no_data_is_no_data(engine):
 
 def test_api_has_no_write_or_trading_routes():
     paths = {p: sorted(ops) for p, ops in app.openapi()["paths"].items() if p.startswith("/derivatives")}
-    assert paths == {"/derivatives/funding/{exchange}/{symbol}": ["get"]}
+    assert paths == {"/derivatives/funding/{exchange}/{symbol}": ["get"],
+                     "/derivatives/open-interest/{exchange}/{symbol}": ["get"]}  # Stage 7.2 adds a read-only route
 
 
 # ------------------------------------------------------------------ CLI

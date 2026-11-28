@@ -29,7 +29,6 @@ one instrument are atomic (repository.save). No orders, no signals.
 """
 
 import logging
-import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -40,53 +39,43 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import Settings
 from app.database.models import DerivativeFundingRate
 from app.database.types import fit_decimal
-from app.derivatives.models import FundingKind, FundingRateRecord, Timing, TimingError, finality_grace
+from app.derivatives.collecting import (
+    BudgetExhausted,
+    CollectorDisabled,  # noqa: F401 - re-exported (CLI, tests)
+    check_enabled,
+    run_with_timeout,
+    select_instruments,
+)
+from app.derivatives.collecting import (
+    RunLimits as _Run,
+)
+from app.derivatives.collecting import (
+    eligible_usdt_perpetual as _eligible,
+)
+from app.derivatives.collecting import (
+    utc_arg as _utc,
+)
+from app.derivatives.models import (
+    FundingKind,
+    FundingRateRecord,
+    Timing,
+    TimingError,
+    finality_grace,
+)
 from app.derivatives.repository import DerivativesRepository
 from app.derivatives.units import UnitError, fraction
-from app.market_data.cancellation import CancelToken, OperationCancelled, cancellation_scope
-from app.market_data.errors import FATAL_FOR_RUN, ExchangeError, FailureCategory
-from app.market_data.models import ContractInfo, FundingRateSettlement, FundingRateSnapshot
-from app.market_data.universe import contract_rejection_reason
+from app.market_data.cancellation import OperationCancelled
+from app.market_data.errors import ExchangeError, FailureCategory
+from app.market_data.models import (
+    ContractInfo,
+    FundingRateSettlement,
+    FundingRateSnapshot,
+)
 
 logger = logging.getLogger(__name__)
 
 SOURCE_CURRENT = "okx_rest_funding_rate"
 SOURCE_HISTORY = "okx_rest_funding_history"
-
-
-class CollectorDisabled(RuntimeError):
-    """AFA_DERIVATIVES_ENABLED is false."""
-
-
-class BudgetExhausted(RuntimeError):
-    """The run's request budget is used up."""
-
-
-@dataclass
-class _Run:
-    """Per-run limits: request budget and circuit breaker."""
-
-    budget: int
-    max_failures: int
-    requests: int = 0
-    consecutive_failures: int = 0
-    stopped: str | None = None
-
-    def spend(self) -> None:
-        if self.requests >= self.budget:
-            self.stopped = self.stopped or f"request_budget_exhausted({self.budget})"
-            raise BudgetExhausted(self.stopped)
-        self.requests += 1
-
-    def ok(self) -> None:
-        self.consecutive_failures = 0
-
-    def failed(self, exc: ExchangeError) -> None:
-        self.consecutive_failures += 1
-        if exc.category in FATAL_FOR_RUN:
-            self.stopped = f"fatal_exchange_error({exc.category.value})"
-        elif self.consecutive_failures >= self.max_failures:
-            self.stopped = f"circuit_open({self.consecutive_failures} consecutive failures, last: {exc.category.value})"
 
 
 @dataclass
@@ -135,21 +124,11 @@ class FundingCollector:
     # ------------------------------------------------------------ run control
 
     def _check_enabled(self) -> None:
-        if not self._s.derivatives_enabled:
-            raise CollectorDisabled("derivatives collection is disabled (AFA_DERIVATIVES_ENABLED=false)")
+        check_enabled(self._s)
 
-    def _guarded(self, fn: Callable[[CancelToken], Any]) -> Any:
-        """Run ``fn`` with a job timeout: the token is cancelled after AFA_DERIVATIVES_JOB_TIMEOUT_SECONDS
-        and every HTTP attempt / retry sleep of the shared adapter honours it."""
-        token = CancelToken()
-        timer = threading.Timer(self._s.derivatives_job_timeout_seconds, token.cancel, args=("job_timeout",))
-        timer.daemon = True
-        timer.start()
-        try:
-            with cancellation_scope(token):
-                return fn(token)
-        finally:
-            timer.cancel()
+    def _guarded(self, fn: Callable[[Any], Any]) -> Any:
+        """Run ``fn`` with the job timeout (AFA_DERIVATIVES_JOB_TIMEOUT_SECONDS), see collecting.run_with_timeout."""
+        return run_with_timeout(self._s.derivatives_job_timeout_seconds, fn)
 
     # ------------------------------------------------------------ current funding
 
@@ -209,23 +188,9 @@ class FundingCollector:
 
     def _select(self, contracts: dict[str, ContractInfo], symbols: list[str] | None, run: _Run,
                 report: CurrentReport) -> list[str]:
-        if symbols:
-            wanted = list(dict.fromkeys(s.strip().upper() for s in symbols))
-            report.not_eligible = [s for s in wanted if s not in contracts]
-            return [s for s in wanted if s in contracts][: self._s.derivatives_max_symbols]
-        try:
-            run.spend()
-            tickers = self._adapter.fetch_tickers()
-        except ExchangeError as exc:
-            logger.warning("Tickers unavailable (%s): instruments taken alphabetically", exc.category.value)
-            report.liquidity_order = False
-            return sorted(contracts)[: self._s.derivatives_max_symbols]
-
-        def turnover(sym: str) -> float:
-            t = tickers.get(sym)
-            return float(t.volume_24h_base * t.last_price) if t is not None else -1.0
-
-        return sorted(contracts, key=lambda s: (-turnover(s), s))[: self._s.derivatives_max_symbols]
+        sel = select_instruments(self._adapter, contracts, symbols, self._s.derivatives_max_symbols, run)
+        report.not_eligible, report.liquidity_order = sel.not_eligible, sel.liquidity_order
+        return sel.selected
 
     # ------------------------------------------------------------ history
 
@@ -358,17 +323,6 @@ def settled_record(item: FundingRateSettlement, received_at: datetime, grace: ti
         realized_rate=fraction(item.realized_rate) if item.realized_rate is not None else None,
         interval_seconds=interval_seconds, method=item.method,
     )
-
-
-def _eligible(contract: ContractInfo) -> bool:
-    return contract_rejection_reason(contract) is None and contract.symbol.endswith("-USDT-SWAP")
-
-
-def _utc(value: datetime, what: str) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{what} must be a timezone-aware datetime")
-    return value.astimezone(UTC)
-
 
 
 # ------------------------------------------------------------------ read side (API / CLI)

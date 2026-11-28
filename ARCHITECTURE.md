@@ -196,3 +196,10 @@ Stage 7.1 adds `funding.py` (collector + read side), `funding_analytics.py`, a r
 (`instId=ANY`, per-row validation) and `fetch_funding_rate_history` (one page); paging, budgets,
 the circuit breaker and the job timeout live in the collector. No new tables.
 
+Stage 7.2 adds `open_interest.py` (collector and read side), `open_interest_analytics.py`, a
+read-only `/derivatives/open-interest/...` route and `oi-*` CLI commands. The OKX adapter gained
+`fetch_open_interest_all` (all SWAPs, validated per row) and `fetch_open_interest_history` (one page
+of one bar size). The enable check, run limits, job timeout and instrument selection shared by both
+collectors moved unchanged from `funding.py` to `collecting.py`. No new tables or migrations, and no
+scanner integration.
+

@@ -145,6 +145,43 @@ class OpenInterest:
 
 
 @dataclass(frozen=True, slots=True)
+class OpenInterestSnapshot:
+    """One instrument's current open interest as published (Stage 7.2). Three DIFFERENT units, each
+    None when the exchange did not provide it - never zero, never derived from another."""
+
+    exchange: str
+    symbol: str
+    inst_type: str
+    contracts: Decimal | None  # OKX oi
+    coin: Decimal | None  # OKX oiCcy (the contract's coin)
+    usd: Decimal | None  # OKX oiUsd (exchange-computed USD value)
+    ts: datetime  # exchange data return time
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class OpenInterestSnapshotBatch:
+    items: list[OpenInterestSnapshot]
+    rejected: dict[str, str]  # instId (or "<row n>") -> reason
+
+
+@dataclass(frozen=True, slots=True)
+class OpenInterestBucket:
+    """One bar of the exchange's open-interest statistics (Stage 7.2). ``period_start`` is the bar label;
+    the value belongs to the whole bar [period_start, period_start + period_seconds)."""
+
+    exchange: str
+    symbol: str
+    period: str  # exchange bar name, e.g. "1H", "1D" (UTC+8 aligned), "1Dutc"
+    period_seconds: int
+    period_start: datetime
+    contracts: Decimal | None
+    coin: Decimal | None
+    usd: Decimal | None
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class MarkPrice:
     exchange: str
     symbol: str

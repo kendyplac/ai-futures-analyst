@@ -374,3 +374,18 @@ stored separately with their real funding interval (8 h, 4 h, 1 h, ... - never a
 lookahead-safe timestamps. Statistics are descriptive, not signals. Details:
 [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+## Derivatives: open interest (Stage 7.2)
+
+```bash
+export AFA_DERIVATIVES_ENABLED=true                       # collection is off by default
+python -m app.derivatives oi-current --symbols BTC-USDT-SWAP,ETH-USDT-SWAP
+python -m app.derivatives oi-backfill --symbols BTC-USDT-SWAP --period 1H --days 2
+python -m app.derivatives oi-analytics --symbols BTC-USDT-SWAP --timeframe 1H --days 2
+curl 'http://127.0.0.1:8000/derivatives/open-interest/okx/BTC-USDT-SWAP?timeframe=1H'
+```
+
+Public OKX data, no keys, manual one-shot runs. Contracts, coin and the exchange's USD value are
+stored separately as published (never converted into each other). Current snapshots and every bar
+size (1H, 1D, 1Dutc, ...) are separate series, and the still-open bar is provisional. Analytics are
+descriptive, not signals. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+

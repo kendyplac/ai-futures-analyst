@@ -48,6 +48,9 @@ from app.market_data.models import (
     FundingRateSnapshotBatch,
     MarkPrice,
     OpenInterest,
+    OpenInterestBucket,
+    OpenInterestSnapshot,
+    OpenInterestSnapshotBatch,
     Ticker,
 )
 from app.market_data.rate_limit import WeightRateLimiter
@@ -438,6 +441,66 @@ class OkxSwapAdapter(HttpExchangeAdapter):
                 ))
             except KeyError as exc:
                 raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+        return out
+
+    # ----------------------------------------------------- open interest (Stage 7.2)
+
+    OI_HISTORY_MAX_LIMIT = 100  # documented maximum rows per open-interest-history request
+    # Documented fixed-length bar sizes. 6H..1W are aligned to UTC+8 (a "1D" bar starts 16:00 UTC), the
+    # "...utc" variants to UTC. 1M / 3M exist but have no fixed length and are not supported here.
+    OI_HISTORY_PERIODS: dict[str, int] = {
+        "5m": 300, "15m": 900, "30m": 1800, "1H": 3600, "2H": 7200, "4H": 14400,
+        "6H": 21600, "12H": 43200, "1D": 86400, "2D": 172800, "3D": 259200, "5D": 432000, "1W": 604800,
+        "6Hutc": 21600, "12Hutc": 43200, "1Dutc": 86400, "2Dutc": 172800, "3Dutc": 259200, "5Dutc": 432000,
+        "1Wutc": 604800,
+    }
+
+    def fetch_open_interest_all(self) -> OpenInterestSnapshotBatch:
+        """Current open interest of every SWAP in ONE request (``instType=SWAP``). Each row is validated
+        on its own: a malformed row is reported in ``rejected`` and does not discard the others."""
+        items: list[OpenInterestSnapshot] = []
+        rejected: dict[str, str] = {}
+        for n, row in enumerate(self._rows("/api/v5/public/open-interest", {"instType": "SWAP"})):
+            inst = row.get("instId") if isinstance(row, dict) else None
+            label = inst if isinstance(inst, str) and inst else f"<row {n}>"
+            try:
+                if not isinstance(row, dict):
+                    raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "open interest row is not an object")
+                if not isinstance(inst, str) or not inst:
+                    raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "missing 'instId'")
+                values = [_opt_dec(row.get(k), k) for k in ("oi", "oiCcy", "oiUsd")]
+                items.append(OpenInterestSnapshot(
+                    exchange=self.name, symbol=inst, inst_type=str(row.get("instType", "")),
+                    contracts=values[0], coin=values[1], usd=values[2],
+                    ts=_ts(_required(row, "ts"), "ts"), source="okx_rest_open_interest"))
+            except KeyError as exc:
+                rejected[label] = f"missing {exc}"
+            except ExchangeError as exc:
+                rejected[label] = exc.detail or exc.category.value
+        return OpenInterestSnapshotBatch(items=items, rejected=rejected)
+
+    def fetch_open_interest_history(self, symbol: str, period: str, *, end: datetime | None = None,
+                                    limit: int = OI_HISTORY_MAX_LIMIT) -> list[OpenInterestBucket]:
+        """One page of ``symbol``'s open-interest bars, newest first, strictly EARLIER than ``end``
+        (OKX ``end`` cursor; None = the newest). OKX keeps the latest 1,440 bars per period (1D since
+        2024-01-01, other periods since early February 2024). The newest bar may still be open."""
+        if period not in self.OI_HISTORY_PERIODS:
+            raise ValueError(f"unsupported period {period!r}; supported: {list(self.OI_HISTORY_PERIODS)}")
+        if not 1 <= limit <= self.OI_HISTORY_MAX_LIMIT:
+            raise ValueError(f"limit must be 1..{self.OI_HISTORY_MAX_LIMIT}")
+        params: dict[str, Any] = {"instId": symbol, "period": period, "limit": str(limit)}
+        if end is not None:
+            params["end"] = str(to_millis(end))
+        out = []
+        for row in self._rows("/api/v5/rubik/stat/contracts/open-interest-history", params):
+            if not isinstance(row, list) or len(row) < 4:
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "open interest history row is not [ts, oi, oiCcy, oiUsd]")
+            if row[0] in (None, ""):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "open interest history row without ts")
+            out.append(OpenInterestBucket(
+                exchange=self.name, symbol=symbol, period=period, period_seconds=self.OI_HISTORY_PERIODS[period],
+                period_start=_ts(row[0], "ts"), contracts=_opt_dec(row[1], "oi"), coin=_opt_dec(row[2], "oiCcy"),
+                usd=_opt_dec(row[3], "oiUsd"), source=f"okx_rubik_oi_{period}"))
         return out
 
     def fetch_open_interest(self, symbol: str) -> OpenInterest:

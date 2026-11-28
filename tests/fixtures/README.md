@@ -40,3 +40,18 @@ the `notice` (code 64008) frame is built from the documented format, not recorde
   `GET /api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&limit=100` recorded on
   2026-11-28, trimmed to the newest 12 unmodified rows (8-hour settlements).
 Pages, gaps, errors and other instruments built on top of these in tests are synthetic.
+
+## OKX open interest (REAL recorded responses, Stage 7.2)
+
+* `okx_real_open_interest_swap_subset.json` — REAL response of
+  `GET /api/v5/public/open-interest?instType=SWAP` recorded on 2026-11-28 (HTTP 200, 554 rows), trimmed
+  to 5 unmodified rows: BTC-USDT-SWAP and ETH-USDT-SWAP (linear), BTC-USD-SWAP (inverse: oiUsd =
+  contracts x 100 USD, oiCcy in BTC - a different formula), AAPL-USDT-SWAP (equity) and XAU-USDT-SWAP
+  (commodity).
+* `okx_real_open_interest_history_1h.json` — REAL response of
+  `GET /api/v5/rubik/stat/contracts/open-interest-history?instId=BTC-USDT-SWAP&period=1H&limit=100`
+  recorded on 2026-11-28, trimmed to the newest 12 unmodified rows `[ts, oi, oiCcy, oiUsd]`.
+* `okx_real_open_interest_history_1d.json` / `..._1dutc.json` — REAL responses (`period=1D` /
+  `period=1Dutc`, `limit=2`, BTC-USDT-SWAP, 2026-11-28), unmodified: 1D bars start 16:00 UTC (UTC+8),
+  1Dutc bars 00:00 UTC.
+Pages, gaps, errors and other instruments built on top of these in tests are synthetic.
