@@ -205,6 +205,7 @@ class FakeConn:
         self.hang, self.error = hang, error
         self.statements: list[str] = []
         self.closed = threading.Event()
+        self.invalidated = False
 
     def execute(self, stmt, *a, **k):
         self.statements.append(str(stmt))
@@ -212,6 +213,9 @@ class FakeConn:
             self.hang.wait()
         if self.error:
             raise self.error
+
+    def invalidate(self):
+        self.invalidated = True
 
     def close(self):
         self.closed.set()
@@ -237,6 +241,7 @@ def test_hanging_lock_check_times_out_and_abandons_the_connection():
     assert not conn.closed.is_set()  # not closed while the probe still uses it
     release.set()
     assert conn.closed.wait(2)  # closed in the background once the probe returned
+    assert conn.invalidated  # session ended, never handed back to the connection pool
 
 
 def test_lock_check_success_and_error():
@@ -308,6 +313,9 @@ def test_postgres_abandoned_session_still_blocks_other_lock_holders(stream_engin
             unblock.wait()
             return real.execute(stmt, *a, **k)
 
+        def invalidate(self):
+            real.invalidate()
+
         def close(self):
             real.close()
 
@@ -315,7 +323,7 @@ def test_postgres_abandoned_session_still_blocks_other_lock_holders(stream_engin
     assert first.check(0.2) is False and not first.held
     second = SingleInstanceLock(stream_engine, name)
     assert second.try_acquire() is False  # the old session still holds it: no unsafe double lock
-    unblock.set()  # probe returns, the abandoned connection is closed, the session ends
+    unblock.set()  # probe returns, the abandoned connection is invalidated, its session ends
     deadline = time.monotonic() + 5
     while not second.try_acquire():
         assert time.monotonic() < deadline

@@ -67,8 +67,8 @@ class SingleInstanceLock:
         """still_held with a client-side time limit (used by the market scanner).
 
         The probe runs in a helper thread. If it does not answer within ``timeout`` seconds the
-        lock counts as LOST: the connection is abandoned (closed in the background once the probe
-        returns) and never used again, so a later release() cannot block on it. The next
+        lock counts as LOST: the connection is abandoned (invalidated - its session ended, never
+        returned to the pool - in the background once the probe returns) and never used again, so a later release() cannot block on it. The next
         try_acquire() opens a fresh connection; if the old session is in fact still alive and
         holding the lock, PostgreSQL refuses the new attempt, so abandoning is always safe.
         No server or TCP settings are changed.
@@ -107,6 +107,10 @@ class SingleInstanceLock:
         def close_later() -> None:
             prober.join()  # a connection is never closed while another thread still uses it
             try:
+                # invalidate, not just close: close() would return the DBAPI connection to the pool
+                # with its session - and the advisory lock - still alive, and a later checkout could
+                # silently re-enter that lock. Invalidating ends the session, which releases the lock.
+                conn.invalidate()
                 conn.close()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Closing an abandoned lock connection failed: %s", type(exc).__name__)
