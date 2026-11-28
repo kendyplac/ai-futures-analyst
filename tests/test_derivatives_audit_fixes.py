@@ -262,6 +262,7 @@ def test_f7_late_provisional_after_final_is_a_stale_skip_not_a_conflict(engine, 
     ("funding", {}), ("open_interest", {}), ("open_interest", {"source": "snap"}),
     ("open_interest", {"period_seconds": 0}), ("long_short", {"metric": "accounts"}),
     ("long_short", {"metric": "accounts", "scope": "instrument"}),
+    ("long_short", {"metric": "accounts", "scope": "instrument", "period_seconds": 86400}),  # source missing (7.3)
 ])
 def test_f8_ambiguous_reads_require_discriminating_filters(engine, dataset, partial):
     repo = DerivativesRepository(engine)
@@ -283,7 +284,7 @@ def test_f8_filtered_reads_return_the_requested_measurement(engine):
     repo.save([LongShortRatioRecord("okx", "BTC-USDT-SWAP", "s", tm, metric=m, ratio=ratio(v))
                for m, v in (("accounts", "2.7"), ("top_trader_positions", "0.9"))])
     got = repo.latest("long_short", as_of=T0 + 3 * H, filters={"metric": "accounts", "scope": "instrument",
-                                                               "period_seconds": 3600}, **Q)
+                                                               "source": "s", "period_seconds": 3600}, **Q)
     assert got.ratio == Decimal("2.7")
     repo.save([point(T0, T0, "1", "snap"), point(T0, T0, "2", "ws")])
     assert repo.latest("open_interest", as_of=T0, filters={"source": "ws", "period_seconds": 0}, **Q).oi_contracts == 2

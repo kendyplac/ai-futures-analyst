@@ -55,3 +55,20 @@ Pages, gaps, errors and other instruments built on top of these in tests are syn
   `period=1Dutc`, `limit=2`, BTC-USDT-SWAP, 2026-11-28), unmodified: 1D bars start 16:00 UTC (UTC+8),
   1Dutc bars 00:00 UTC.
 Pages, gaps, errors and other instruments built on top of these in tests are synthetic.
+
+## OKX long/short ratios (REAL recorded responses, Stage 7.3)
+
+Recorded on 2026-11-28 at 19:18 UTC (HTTP 200), unmodified rows:
+* `okx_real_long_short_accounts_1h.json`: `long-short-account-ratio-contract?instId=BTC-USDT-SWAP&period=1H&limit=5`.
+* `okx_real_long_short_top_accounts_1h.json`: `long-short-account-ratio-contract-top-trader` (same parameters).
+* `okx_real_long_short_top_positions_1h.json`: `long-short-position-ratio-contract-top-trader` (same parameters).
+* `okx_real_long_short_currency_1h.json`: `long-short-account-ratio?ccy=BTC&period=1H`, trimmed to the
+  newest 6 of 720 rows (2-decimal values).
+* `okx_real_long_short_accounts_1dutc.json`: contract ratio, `period=1Dutc&limit=2` (bars start 00:00 UTC).
+* `okx_real_long_short_currency_1d.json`: currency ratio, `period=1D`, trimmed to the newest 3 of 180
+  rows (bars start 16:00 UTC).
+* `okx_real_long_short_currency_error_period.json`: the real error envelope for `period=4H` on the
+  currency endpoint (`51000`).
+
+The newest bar of each response was still open when recorded. Pages, gaps, errors and other symbols
+used in the tests are synthetic.

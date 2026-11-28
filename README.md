@@ -389,3 +389,22 @@ stored separately as published (never converted into each other). Current snapsh
 size (1H, 1D, 1Dutc, ...) are separate series, and the still-open bar is provisional. Analytics are
 descriptive, not signals. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+## Derivatives: long/short ratios (Stage 7.3)
+
+```bash
+export AFA_DERIVATIVES_ENABLED=true                       # collection is off by default
+python -m app.derivatives ls-current --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --period 5m
+python -m app.derivatives ls-backfill --symbols BTC-USDT-SWAP --period 1H --days 2
+python -m app.derivatives ls-analytics --symbols BTC-USDT-SWAP --dataset top_positions
+curl 'http://127.0.0.1:8000/derivatives/long-short/okx/BTC?dataset=currency_accounts&timeframe=1D'
+```
+
+Public OKX data, no keys, manual one-shot runs. There are four different statistics, stored as
+separate series and never combined:
+* the account ratio of a contract;
+* the top-trader account ratio;
+* the top-trader position-size ratio;
+* the currency-level account ratio.
+The exchange ratio is stored as published. Shares are calculated only for display and labelled as
+such. Analytics are descriptive, not signals. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+

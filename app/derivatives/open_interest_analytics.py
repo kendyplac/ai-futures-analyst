@@ -55,7 +55,7 @@ def pct_change(old: Decimal, new: Decimal) -> Decimal | None:
     return rounded(lambda: (new - old) / old * 100)
 
 
-def _change(a: tuple[datetime, Decimal], b: tuple[datetime, Decimal], period_seconds: int) -> dict[str, Any]:
+def change(a: tuple[datetime, Decimal], b: tuple[datetime, Decimal], period_seconds: int) -> dict[str, Any]:
     elapsed = (b[0] - a[0]).total_seconds()
     return {"from_time": a[0], "to_time": b[0], "from": a[1], "to": b[1], "absolute": b[1] - a[1],
             "percent": pct_change(a[1], b[1]), "elapsed_seconds": elapsed,
@@ -83,8 +83,8 @@ def _analyze_unit(points: list[OIPoint], unit: str, period_seconds: int, zscore:
     out["status"] = "OK"
     out["latest"] = {"time": values[-1][0], "value": values[-1][1]}
     if len(values) >= 2:
-        out["change_from_previous"] = _change(values[-2], values[-1], period_seconds)
-        out["change_over_window"] = _change(values[0], values[-1], period_seconds)
+        out["change_from_previous"] = change(values[-2], values[-1], period_seconds)
+        out["change_over_window"] = change(values[0], values[-1], period_seconds)
     lo = min(values, key=lambda v: (v[1], v[0]))
     hi = max(values, key=lambda v: (v[1], v[0]))
     total = sum((v for _, v in values), Decimal(0))
@@ -93,6 +93,16 @@ def _analyze_unit(points: list[OIPoint], unit: str, period_seconds: int, zscore:
         out["anomalies"] = None
         out["anomalies_reason"] = "snapshot series are irregularly spaced; anomalies are computed for bar series only"
         return out
+    out.update(step_statistics(values, period_seconds, zscore, min_samples))
+    return out
+
+
+def step_statistics(values: list[tuple[datetime, Decimal]], period_seconds: int, zscore: Decimal,
+                    min_samples: int) -> dict[str, Any]:
+    """Dynamics and z-score anomalies of the percent steps between CONSECUTIVE bars exactly one period
+    apart (gaps skipped, never bridged; a step from a non-positive base has no percent and is skipped).
+    Shared by the open-interest and long/short analytics."""
+    out: dict[str, Any] = {}
     steps = []
     for a, b in zip(values, values[1:]):
         if (b[0] - a[0]).total_seconds() == period_seconds:
@@ -122,7 +132,7 @@ def _analyze_unit(points: list[OIPoint], unit: str, period_seconds: int, zscore:
     return out
 
 
-def _missing_bars(points: list[OIPoint], period_seconds: int, max_list: int = 10) -> dict[str, Any] | None:
+def missing_bars(points: list[Any], period_seconds: int, max_list: int = 10) -> dict[str, Any] | None:
     if not period_seconds or len(points) < 2:
         return None
     first, last = points[0].time, points[-1].time
@@ -151,6 +161,6 @@ def analyze(points: list[OIPoint], *, period_seconds: int, units: tuple[str, ...
     threshold = Decimal(str(zscore))
     return {
         "count": len(points), "status": "OK", "first_time": points[0].time, "last_time": points[-1].time,
-        "period_seconds": period_seconds, "missing_bars": _missing_bars(points, period_seconds),
+        "period_seconds": period_seconds, "missing_bars": missing_bars(points, period_seconds),
         "units": {u: _analyze_unit(points, u, period_seconds, threshold, min_samples) for u in units},
     }

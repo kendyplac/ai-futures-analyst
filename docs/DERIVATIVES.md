@@ -4,9 +4,9 @@ Public, read-only derivatives market data: funding rates, open interest, long/sh
 liquidations. No API keys, no orders, no signals.
 
 **Stage 7.0** added the time model, units, tables, repository, freshness and settings.
-**Stage 7.1** added the funding-rate collector, **Stage 7.2** the open-interest collector (both
-below). Long/short (7.3) and liquidations (7.4) are not implemented yet. Nothing is scheduled; collection is manual and disabled
-by default (`AFA_DERIVATIVES_ENABLED=false`).
+**Stage 7.1** added the funding-rate collector, **Stage 7.2** the open-interest collector and
+**Stage 7.3** the long/short ratio collector (all below). Liquidations (7.4) are not implemented yet.
+Nothing is scheduled; collection is manual and disabled by default (`AFA_DERIVATIVES_ENABLED=false`).
 
 ## Stage 7.1 - funding-rate collector (OKX)
 
@@ -144,6 +144,103 @@ Analytics (`open_interest_analytics.py`; one series, each unit separately, final
 * Division-based values carry 50 significant digits. Descriptive only: no signal, no forecast, no
   bullish/bearish reading.
 
+## Stage 7.3 - long/short ratio collector (OKX)
+
+One-shot, manual, public data only (no keys); `AFA_DERIVATIVES_ENABLED=true` is required for
+`ls-current` / `ls-backfill`. Nothing is scheduled and nothing runs on import.
+
+```bash
+python -m app.derivatives ls-current [--symbols BTC-USDT-SWAP,ETH-USDT-SWAP] [--currencies BTC] [--datasets ...] [--period 5m]
+python -m app.derivatives ls-backfill --symbols BTC-USDT-SWAP --period 1H --days 2 [--datasets accounts,top_positions]
+python -m app.derivatives ls-backfill --currencies BTC --period 1D --days 30 --datasets currency_accounts
+python -m app.derivatives ls-latest --symbols BTC-USDT-SWAP [--dataset accounts|top_accounts|top_positions|currency_accounts] [--timeframe 1H]
+python -m app.derivatives ls-history --symbols BTC --dataset currency_accounts [--timeframe 1H] [--days 7] [--rows 20]
+python -m app.derivatives ls-analytics --symbols BTC-USDT-SWAP --dataset top_positions [--timeframe 1H] [--days 7] [--zscore 3]
+python -m app.derivatives ls-status --symbols BTC-USDT-SWAP --currencies BTC [--timeframes 5m,1H,1D]
+curl 'http://127.0.0.1:8000/derivatives/long-short/okx/BTC-USDT-SWAP?dataset=top_positions&timeframe=1H&days=2'
+curl 'http://127.0.0.1:8000/derivatives/long-short/okx/BTC?dataset=currency_accounts&timeframe=1D&days=30'
+```
+
+API `GET /derivatives/long-short/{exchange}/{symbol}` (read-only) takes these parameters:
+* `dataset` (default `accounts`);
+* `scope` and `metric`, optional checks that must match the dataset (otherwise 422
+  `incompatible_filters`);
+* `timeframe`, the bar size (default `1H`; validated per dataset);
+* `days`, `as_of`, `limit`, `zscore` and `include_provisional`.
+
+For `currency_accounts` the symbol is a coin, e.g. `BTC`. Decimals are exact strings and times are
+UTC, with no lookahead. 422 for invalid input, 503 without a database.
+
+**Four statistics, four separate series (never combined):**
+
+| dataset | OKX endpoint (`/api/v5/rubik/stat/contracts/...`) | scope / metric | what the ratio measures |
+|---|---|---|---|
+| `accounts` | `long-short-account-ratio-contract?instId=` | instrument / `accounts` | accounts net long ÷ accounts net short on ONE contract (all traders); a count of accounts, not size or capital |
+| `top_accounts` | `long-short-account-ratio-contract-top-trader?instId=` | instrument / `top_trader_accounts` | the same account ratio among OKX's top 5 % traders by open position value; not all traders |
+| `top_positions` | `long-short-position-ratio-contract-top-trader?instId=` | instrument / `top_trader_positions` | long position size ÷ short position size of those top 5 % traders; a size ratio, not a number of accounts |
+| `currency_accounts` | `long-short-account-ratio?ccy=` | currency / `accounts` | users net long vs net short across OKX expiry and perpetual futures of one coin; an aggregate - not one swap, not market-wide |
+
+Facts (OKX docs and live checks, 2026-11-28):
+
+* **Response:** rows `[ts, ratio]`, newest first. `ts` is the bar start, and the bar's value is the
+  latest observation inside it. The newest bar is still open: its value changes between requests.
+* **Contract endpoints** (`accounts`, `top_accounts`, `top_positions`):
+  * Bar sizes are the same as for open-interest history: `5m 15m 30m 1H 2H 4H`, UTC+8-aligned
+    `6H 12H 1D 2D 3D 5D 1W` (1D starts 16:00 UTC), and UTC-aligned `6Hutc ... 1Wutc`. `1M`/`3M`
+    are not supported here (no fixed length).
+  * `end` is exclusive and `begin` is exclusive. `limit` is at most 100; 101 is silently capped.
+  * Depth is the latest 1,440 bars (1H: 59 days back returned data, 61 days back was empty).
+    Documented data start: 2024-01-01 for 1D and early February 2024 for other periods (`accounts`);
+    March 22, 2024 for the top-trader endpoints (live: the first 1D bar is 2024-03-21 16:00 UTC).
+  * Rate limit: 5 requests / 2 s, per IP + instrument.
+* **Currency endpoint:**
+  * Only `5m`, `1H` and `1D` (UTC+8) are accepted; others fail with `51000 ... support [5m,1H,1D]`.
+  * One response holds the whole window back from now: 5m = 2 days (576 bars), 1H = 30 days (720),
+    1D = 180 days (180). There is no `limit` parameter.
+  * `begin` and `end` are inclusive. A time outside the window fails with `50030 Illegal time
+    range`, and an unknown coin with `51012 Token does not exist`.
+  * Values have only 2 decimals (e.g. `3.13`). Rate limit: 5 requests / 2 s, per IP.
+* **Rate limiting:** these requests carry a weight of `ceil(AFA_OKX_RATE_LIMIT_REQUESTS_PER_2S / 4)`
+  in the shared limiter, so at most about 4 go out per 2 s (OKX allows 5). Live: 13 requests took
+  5.7 s.
+
+Storage (table `derivative_long_short_ratios`, no new table or migration):
+* One row per bar, keyed by (exchange, scope, symbol, metric, source, period_seconds, slot_time).
+  `source = okx_rubik_ls_<contract|top_acct|top_pos|ccy>_<period>` names the endpoint and the bar
+  size.
+* `ratio` is stored exactly as published (dimensionless, not percent; NUMERIC(38, 18)).
+* A missing, negative or oversized value is rejected on its own and never replaced; 0 is stored as
+  published.
+* A bar is final only once received at least the finality grace after its end, and then it is
+  available from `period_end`. A bar received earlier is provisional: available from `received_at`,
+  hidden from reads and analytics unless asked for, and replaced later (`updated`). Final bars are
+  immutable: a different value is a `conflict`.
+* `ls-current` stores the last two periods plus the grace, so the newest final bar is always
+  included. Without `--symbols` it uses `AFA_DERIVATIVES_LONG_SHORT_SYMBOLS`, else the most liquid up
+  to `AFA_DERIVATIVES_LONG_SHORT_MAX_SYMBOLS`; currencies default to the instruments' base coins.
+  Inverse/equity swaps and coins without an active USDT perpetual are `not_eligible`.
+* Backfill: contract series page with `end` (small first page for small ranges, then 100) and stop
+  at `start` or an empty page (`reached_history_start`); a page not older than its cursor is an
+  error. Currency series use one request. `begin`/`end` are omitted at the window edges, and the
+  start is clamped to the window (`history_limit_note`). Limits, the shared budget, the circuit
+  breaker, the job timeout (CancelToken) and atomic, idempotent saves per series are as in Stage
+  7.1/7.2 (`collecting.py`).
+
+Analytics (`long_short_analytics.py`; one series, final bars only):
+* `change`: `absolute = b - a`, and `percent = (b - a) / a x 100` only when `a > 0`.
+* `latest`, `previous`, `change_from_previous` (`regular` = exactly one period apart),
+  `change_over_window`, `min`, `max` and `mean = sum / n`.
+* `missing_bars`: `expected = (last - first) / period + 1`.
+* `dynamics` and z-score `anomalies` over one-period steps; at least 10 steps, |z| >= 3 by default.
+  This uses the same code as open interest (`step_statistics`).
+* Calculated shares, labelled and never stored: `long_share = r / (1 + r)` and
+  `short_share = 1 / (1 + r)`, only for `r > 0`. For account datasets these are shares of accounts;
+  for `top_positions` they are shares of position size.
+* Freshness: STALE after `AFA_DERIVATIVES_FRESHNESS_LONG_SHORT_SECONDS` + one period + the grace.
+* Descriptive only. A ratio above 1 is not "bullish" and below 1 is not "bearish". A change does not
+  prove a capital flow. Top-trader ratios are neither forecasts nor ratios of all participants.
+  There are no signals.
+
 ## Modules (`app/derivatives/`)
 
 | File | Responsibility |
@@ -154,8 +251,10 @@ Analytics (`open_interest_analytics.py`; one series, each unit separately, final
 | `funding_analytics.py` | Descriptive funding statistics (pure functions) |
 | `open_interest.py` | Stage 7.2 open-interest collector (current + history) and `open_interest_view` (read side) |
 | `open_interest_analytics.py` | Descriptive open-interest analytics per unit (pure functions) |
+| `long_short.py` | Stage 7.3 long/short collector (4 datasets, current + history) and `long_short_view` (read side) |
+| `long_short_analytics.py` | Descriptive long/short statistics of one series, calculated shares (pure functions) |
 | `collecting.py` | Shared collector pieces: enable check, run limits (budget, circuit breaker), job timeout, instrument selection |
-| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...` and `GET /derivatives/open-interest/...`; CLI |
+| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`, `/open-interest/...`, `/long-short/...`; CLI |
 | `schemas.py` | Dataset registry: table, natural key, allowed filters, unit of every numeric column |
 | `repository.py` | Idempotent batch upserts and point-in-time reads (`as_of` is mandatory); no network |
 | `freshness.py` | `OK / STALE / PARTIAL / NO_DATA / UNSUPPORTED`, coverage of a time window, per-metric thresholds |
@@ -195,7 +294,8 @@ Reads (`DerivativesRepository.query/latest`) require `as_of` and return only row
 `received_at <= as_of` and `available_at <= as_of` must hold, so a clock-skewed value is never
 returned early. Each dataset has required filters, because rows that differ in them are different
 measurements: funding `kind`; open interest `source` + `period_seconds`; long/short `scope` +
-`metric` + `period_seconds`. A read without them is rejected as ambiguous. Missing values stay
+`metric` + `source` + `period_seconds` (`source` added in Stage 7.3: OKX 1D and 1Dutc are both
+86,400 s). A read without them is rejected as ambiguous. Missing values stay
 missing: no zero, no interpolation, no forward fill. `coverage()` returns intervals as known at
 `as_of` (last_seen_at capped at as_of; an interval that ended later is returned as still open).
 

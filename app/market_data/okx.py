@@ -46,6 +46,7 @@ from app.market_data.models import (
     FundingRateSettlement,
     FundingRateSnapshot,
     FundingRateSnapshotBatch,
+    LongShortBucket,
     MarkPrice,
     OpenInterest,
     OpenInterestBucket,
@@ -56,6 +57,10 @@ from app.market_data.models import (
 from app.market_data.rate_limit import WeightRateLimiter
 from app.market_data.timeframes import Timeframe, from_millis, to_millis
 from app.market_data.validation import CandleValidationError, validate_candle
+
+# Long/short dataset -> source tag (the source also names the bar size, so 1D and 1Dutc never mix).
+LS_SOURCE_TAGS: dict[str, str] = {"accounts": "contract", "top_accounts": "top_acct", "top_positions": "top_pos",
+                                  "currency_accounts": "ccy"}
 
 # Our Timeframe -> OKX "bar" parameter. NOTE "1Dutc": plain "1D" is UTC+8 aligned.
 BAR_MAP: dict[Timeframe, str] = {
@@ -501,6 +506,65 @@ class OkxSwapAdapter(HttpExchangeAdapter):
                 exchange=self.name, symbol=symbol, period=period, period_seconds=self.OI_HISTORY_PERIODS[period],
                 period_start=_ts(row[0], "ts"), contracts=_opt_dec(row[1], "oi"), coin=_opt_dec(row[2], "oiCcy"),
                 usd=_opt_dec(row[3], "oiUsd"), source=f"okx_rubik_oi_{period}"))
+        return out
+
+    # ----------------------------------------------------- long/short ratios (Stage 7.3)
+
+    LS_MAX_LIMIT = 100  # documented maximum rows per contract long/short request (more is silently capped)
+    LS_REQUESTS_PER_2S = 4  # OKX allows 5 per 2 s for these endpoints; stay below it
+    # dataset -> (path, query parameter naming the series). Verified live 2026-11-28.
+    LS_ENDPOINTS: dict[str, tuple[str, str]] = {
+        "accounts": ("/api/v5/rubik/stat/contracts/long-short-account-ratio-contract", "instId"),
+        "top_accounts": ("/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader", "instId"),
+        "top_positions": ("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader", "instId"),
+        "currency_accounts": ("/api/v5/rubik/stat/contracts/long-short-account-ratio", "ccy"),
+    }
+    # The three contract endpoints document the same bar sizes as open-interest history (1M / 3M excluded:
+    # no fixed length). The currency endpoint accepts only 5m / 1H / 1D (other values: code 51000) and
+    # serves a fixed window back from now (2 days / 30 days / 180 days) in ONE response, no limit parameter.
+    LS_CONTRACT_PERIODS: dict[str, int] = OI_HISTORY_PERIODS
+    LS_CURRENCY_PERIODS: dict[str, int] = {"5m": 300, "1H": 3600, "1D": 86400}
+    LS_CURRENCY_WINDOW_DAYS: dict[str, int] = {"5m": 2, "1H": 30, "1D": 180}
+
+    def ls_periods(self, dataset: str) -> dict[str, int]:
+        if dataset not in self.LS_ENDPOINTS:
+            raise ValueError(f"unknown long/short dataset {dataset!r}; supported: {list(self.LS_ENDPOINTS)}")
+        return self.LS_CURRENCY_PERIODS if dataset == "currency_accounts" else self.LS_CONTRACT_PERIODS
+
+    def fetch_long_short_history(self, dataset: str, symbol: str, period: str, *, end: datetime | None = None,
+                                 begin: datetime | None = None, limit: int = LS_MAX_LIMIT) -> list[LongShortBucket]:
+        """One page of a long/short ratio series, newest first. ``symbol`` is an instrument id, or a
+        currency (e.g. "BTC") for ``currency_accounts``.
+
+        Cursor semantics differ (verified live 2026-11-28): the contract endpoints return rows strictly
+        EARLIER than ``end`` and strictly NEWER than ``begin``, at most 100 per request, from the latest
+        1,440 bars; the currency endpoint treats ``begin`` / ``end`` as INCLUSIVE, ignores ``limit`` and
+        rejects times outside its window (code 50030). The newest bar may still be open."""
+        periods = self.ls_periods(dataset)
+        if period not in periods:
+            raise ValueError(f"unsupported period {period!r} for {dataset}; supported: {list(periods)}")
+        if not 1 <= limit <= self.LS_MAX_LIMIT:
+            raise ValueError(f"limit must be 1..{self.LS_MAX_LIMIT}")
+        path, key = self.LS_ENDPOINTS[dataset]
+        params: dict[str, Any] = {key: symbol, "period": period}
+        if dataset != "currency_accounts":
+            params["limit"] = str(limit)
+        if end is not None:
+            params["end"] = str(to_millis(end))
+        if begin is not None:
+            params["begin"] = str(to_millis(begin))
+        budget = getattr(self._limiter, "_budget", self.LS_REQUESTS_PER_2S)
+        weight = max(1, -(-budget // self.LS_REQUESTS_PER_2S))  # ceil: at most ~4 of these per 2 s
+        out = []
+        for row in self._get_json(path, params, weight=weight)["data"]:
+            if not isinstance(row, list) or len(row) < 2:
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "long/short row is not [ts, ratio]")
+            if row[0] in (None, ""):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "long/short row without ts")
+            out.append(LongShortBucket(
+                exchange=self.name, symbol=symbol, dataset=dataset, period=period, period_seconds=periods[period],
+                period_start=_ts(row[0], "ts"), ratio=_opt_dec(row[1], "ratio"),
+                source=f"okx_rubik_ls_{LS_SOURCE_TAGS[dataset]}_{period}"))
         return out
 
     def fetch_open_interest(self, symbol: str) -> OpenInterest:

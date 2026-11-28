@@ -182,6 +182,23 @@ class OpenInterestBucket:
 
 
 @dataclass(frozen=True, slots=True)
+class LongShortBucket:
+    """One bar of an exchange long/short ratio series (Stage 7.3). ``dataset`` names the OKX statistic
+    (accounts / top_accounts / top_positions / currency_accounts); ``symbol`` is an instrument id, or a
+    currency for ``currency_accounts``. ``ratio`` is the exchange's long/short ratio exactly as published
+    (dimensionless, not percent); None when the exchange sent no value."""
+
+    exchange: str
+    symbol: str
+    dataset: str
+    period: str
+    period_seconds: int
+    period_start: datetime
+    ratio: Decimal | None
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class MarkPrice:
     exchange: str
     symbol: str

@@ -1,4 +1,4 @@
-"""Read-only derivatives API (Stage 7.1 funding, Stage 7.2 open interest). Reads the database only - it never calls an
+"""Read-only derivatives API (Stage 7.1 funding, Stage 7.2 open interest, Stage 7.3 long/short). Reads the database only - it never calls an
 exchange and never starts a collector. Decimals are returned as strings (exact)."""
 
 import re
@@ -19,6 +19,7 @@ from app.derivatives.repository import DerivativesRepository
 
 router = APIRouter(prefix="/derivatives", tags=["derivatives"])
 _USDT_SWAP = re.compile(r"[A-Z0-9]{1,30}-USDT-SWAP")
+_CURRENCY = re.compile(r"[A-Z0-9]{1,20}")
 
 
 def _error(status: int, category: str, message: str) -> JSONResponse:
@@ -121,4 +122,54 @@ def open_interest(
         return _error(503, "database_error", f"derivatives tables unavailable ({type(exc).__name__}); "
                                              "are the migrations applied (alembic upgrade head)?")
     view["timeframe"] = timeframe
+    return JSONResponse(content=exact_json(view))
+
+
+@router.get("/long-short/{exchange}/{symbol}")
+def long_short(
+    exchange: Annotated[Literal["okx"], Path()],
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{1,40}$", description="instrument id, or a currency for currency_accounts")],
+    dataset: Literal["accounts", "top_accounts", "top_positions", "currency_accounts"] = "accounts",
+    scope: Literal["instrument", "currency"] | None = None,
+    metric: Literal["accounts", "top_trader_accounts", "top_trader_positions"] | None = None,
+    timeframe: Annotated[str, Query(max_length=8, description="OKX bar size, e.g. 5m, 1H, 1D (UTC+8), 1Dutc")] = "1H",
+    days: Annotated[int, Query(ge=1, le=1500)] = 7,
+    as_of: Annotated[datetime | None, Query(description="ISO time with timezone; default now; never in the future")] = None,
+    limit: Annotated[int, Query(ge=1, le=2000)] = 200,
+    zscore: Annotated[float, Query(gt=0, le=20)] = 3.0,
+    include_provisional: bool = False,
+    engine: Engine | None = Depends(get_engine),
+) -> Any:
+    """Stored long/short ratios of ONE series (dataset + bar size) of one instrument or currency as known
+    at ``as_of``: rows, descriptive analytics, freshness. ``scope`` / ``metric`` are optional checks that
+    must match the dataset (incompatible series are never mixed). Not a signal."""
+    from app.derivatives.long_short import DATASETS, long_short_view
+
+    spec = DATASETS[dataset]
+    if (scope is not None and scope != spec.scope.value) or (metric is not None and metric != spec.metric.value):
+        return _error(422, "incompatible_filters",
+                      f"dataset {dataset} is scope={spec.scope.value}, metric={spec.metric.value}")
+    symbol = symbol.upper()
+    pattern, example = (_CURRENCY, "BTC") if dataset == "currency_accounts" else (_USDT_SWAP, "BTC-USDT-SWAP")
+    if not pattern.fullmatch(symbol):
+        return _error(422, "invalid_symbol", f"{dataset} needs a symbol like {example}")
+    now = datetime.now(UTC)
+    if as_of is None:
+        as_of = now
+    elif as_of.tzinfo is None:
+        return _error(422, "invalid_as_of", "as_of needs a timezone, e.g. 2026-11-28T12:00:00Z")
+    elif as_of > now:
+        return _error(422, "invalid_as_of", "as_of cannot be in the future")
+    as_of = as_of.astimezone(UTC)
+    if engine is None:
+        return _error(503, "database_not_configured", "No database is configured.")
+    try:
+        view = long_short_view(DerivativesRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
+                               dataset=dataset, period=timeframe, as_of=as_of, start=as_of - timedelta(days=days),
+                               limit=limit, zscore=zscore, include_provisional=include_provisional)
+    except ValueError as exc:
+        return _error(422, "invalid_parameter", str(exc))
+    except SQLAlchemyError as exc:
+        return _error(503, "database_error", f"derivatives tables unavailable ({type(exc).__name__}); "
+                                             "are the migrations applied (alembic upgrade head)?")
     return JSONResponse(content=exact_json(view))

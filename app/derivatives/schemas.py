@@ -50,7 +50,9 @@ DATASETS: dict[str, Dataset] = {
         "long_short", DerivativeLongShortRatio, LongShortRatioRecord,
         key=("exchange", "scope", "symbol", "metric", "source", "period_seconds", "slot_time"),
         filters=frozenset({"scope", "metric", "source", "period_seconds"}),
-        required_filters=("scope", "metric", "period_seconds"),
+        # source is required too (Stage 7.3): it names the bar alignment, so e.g. OKX 1D (UTC+8) and
+        # 1Dutc (both 86,400 s) of the same metric can never be read as one series.
+        required_filters=("scope", "metric", "source", "period_seconds"),
         units={"ratio": "dimensionless ratio (not percent)"},
     ),
     "liquidations": Dataset(

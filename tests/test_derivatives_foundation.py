@@ -265,7 +265,8 @@ def test_long_short_metrics_are_stored_separately(engine):
                          ("top_trader_positions", "0.9046015203355529"))]
     assert repo.save(recs).inserted == 3
     pos = repo.query("long_short", exchange="okx", symbol="BTC-USDT-SWAP", as_of=T0 + 2 * H,
-                     filters={"metric": "top_trader_positions", "scope": "instrument", "period_seconds": 3600})
+                     filters={"metric": "top_trader_positions", "scope": "instrument", "source": "okx_rubik",
+                              "period_seconds": 3600})
     assert [r.ratio for r in pos] == [Decimal("0.9046015203355529")]  # exact, as published (16 decimals)
 
 

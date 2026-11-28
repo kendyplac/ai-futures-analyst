@@ -11,7 +11,7 @@ Each stage is built, tested and approved before the next one starts.
 | 4 | **Live streaming** ✅ OKX | WebSocket ticker/candle streaming with reconnect, heartbeat, REST gap recovery, freshness/health status; verified on the live OKX WebSocket (Binance streaming not done: region-blocked) |
 | 5 | **Technical analysis** ✅ read-only analytical core | Indicators (EMA, RSI, ATR, MACD, VWAP, etc.), multi-timeframe features, market structure (swings, trend, support/resistance); unit-tested against known values |
 | 6 | **Market scanner** ✅ | Live OKX USDT-perpetual universe with exclusion reasons; descriptive conditions; transparent attention ranking (not a signal); bounded concurrency, REST-fill budget, rate limits, single-scan lock, cancellation; `/scanner/*` API, CLI; live scans of 10 and 50 instruments |
-| 7 | Derivatives metrics (7.0 foundation ✅, 7.1 funding ✅, 7.2 open interest ✅) | Open interest, funding rate, long/short ratio, liquidations where available; missing data explicit. 7.0: units, time model (no lookahead), tables (migration 0005), repository, freshness, settings - no collectors yet |
+| 7 | Derivatives metrics (7.0 foundation ✅, 7.1 funding ✅, 7.2 open interest ✅, 7.3 long/short ✅) | Open interest, funding rate, long/short ratio, liquidations where available; missing data explicit. 7.0: units, time model (no lookahead), tables (migration 0005), repository, freshness, settings - no collectors yet |
 | 8 | News | Free RSS/public sources, dedupe, storage; no AI yet |
 | 9 | Macro calendar | Event-risk windows (FOMC, CPI, etc.) from a public source |
 | 10 | AI analyst | LLM news classification and commentary with schema-validated output; cost limits; no trading authority |

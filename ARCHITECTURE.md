@@ -203,3 +203,10 @@ of one bar size). The enable check, run limits, job timeout and instrument selec
 collectors moved unchanged from `funding.py` to `collecting.py`. No new tables or migrations, and no
 scanner integration.
 
+Stage 7.3 adds `long_short.py` (collector and read side for four separate OKX statistics),
+`long_short_analytics.py`, a read-only `/derivatives/long-short/...` route and `ls-*` CLI commands.
+The OKX adapter gained `fetch_long_short_history` (one page of one dataset, with weighted rate
+limiting). `step_statistics`, `change` and `missing_bars` in `open_interest_analytics.py` are now
+shared with long/short. The long/short repository reads now require `source`. No new tables or
+migrations, and no scanner integration.
+
