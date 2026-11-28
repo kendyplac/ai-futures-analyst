@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from app.market_data.cancellation import cancellable_sleep, raise_if_cancelled
 from app.market_data.errors import ExchangeError, FailureCategory
 from app.market_data.exchange import ExchangeAdapter
 from app.market_data.rate_limit import WeightRateLimiter
@@ -103,7 +104,11 @@ class HttpExchangeAdapter(ExchangeAdapter):
     def _get_json(self, path: str, params: dict[str, Any] | None, weight: int = 1) -> Any:
         last_error: ExchangeError | None = None
         for attempt in range(self._max_retries + 1):
+            # Cooperative cancellation (no-op unless the calling thread installed a CancelToken):
+            # nothing new is sent after cancellation; an in-flight request ends within its timeout.
+            raise_if_cancelled()
             self._limiter.acquire(weight)
+            raise_if_cancelled()
             retry_after: float | None = None
             try:
                 response = self._client.get(path, params=params)
@@ -123,6 +128,7 @@ class HttpExchangeAdapter(ExchangeAdapter):
                         ) from None
                     error = self._check_payload(data)
                     if error is None:
+                        raise_if_cancelled()  # a cancelled caller must not store a late response
                         return data
                 last_error = error
                 header = response.headers.get("Retry-After")
@@ -143,5 +149,5 @@ class HttpExchangeAdapter(ExchangeAdapter):
                 self._max_retries,
                 delay,
             )
-            self._sleep(delay)
+            cancellable_sleep(delay, self._sleep)
         raise last_error  # pragma: no cover - loop always raises or returns

@@ -11,19 +11,24 @@ probability of profit, a prediction accuracy or a profitability measure.
 POST /scanner/run  |  python -m app.scanner run  |  periodic loop (AFA_SCANNER_ENABLED)
         |
 ScannerService.start ── in-process busy flag + PostgreSQL advisory lock ("one scan per exchange")
-        |                cooldown for manual runs; run row in scanner_runs (status running)
+        |                cooldown for manual runs; leftover 'running' rows -> failed; new run row
+        |                (any failure here releases both guards and is re-raised)
         v
 UniverseService.get (cached AFA_SCANNER_UNIVERSE_TTL_SECONDS)
    list_contracts (1 request) + fetch_tickers (1 batched request, OKX) -> eligible + excluded reasons
         v
 selection: include/exclude lists, liquidity filter, max_symbols (most liquid first)
         v
-bounded worker pool (AFA_SCANNER_MAX_CONCURRENCY tasks, each one instrument at a time in a thread)
-   per timeframe: stored candles -> (only if missing/stale and budget left) REST fill via the
-   existing rate-limited adapter -> build_series -> analyze_series (Stage 5) -> compare_timeframes
-   -> derive_conditions -> eligibility -> score_instrument
+per-scan ThreadPoolExecutor(max_workers=AFA_SCANNER_MAX_CONCURRENCY) fed by as many asyncio workers
+   each instrument runs under a CancelToken (child of the scan token); lock watcher checks the
+   advisory lock every AFA_SCANNER_LOCK_CHECK_SECONDS
+   per timeframe: stored candles -> (only if missing/stale, budget left, breaker closed) REST fill
+   via the existing rate-limited adapter -> build_series -> analyze_series (Stage 5)
+   -> compare_timeframes -> derive_conditions -> eligibility -> score_instrument
+   -> CANDIDATE (main ranking) or PRELIMINARY (separate ranking)
         v
-summary + ranked results -> scanner_runs (JSON); GET /scanner/* read them
+executor shutdown (every thread of the scan has ended) -> summary + results -> scanner_runs (JSON)
+        -> only now the advisory lock and the busy flag are released; GET /scanner/* read the runs
 ```
 
 Code: `app/scanner/` - `universe.py`, `conditions.py`, `ranking.py`, `service.py`, `api.py`,
@@ -60,11 +65,17 @@ region-blocked from the build environment.
    the per-scan budget `AFA_SCANNER_MAX_FILL_SERIES` allows; `AFA_SCANNER_FILL_CANDLES` (default
    300 = one OKX request) are requested. Fills are idempotent and never overwrite closed candles.
 3. Failures are per instrument (`FILL_FAILED(1h: rate_limited)`), the scan continues with the stored
-   data. A regional block or IP ban stops all further fills for that scan (`rest_fill_blocked`).
+   data. Further fills stop for the rest of the scan (`rest_fill_blocked`, later series get
+   `FILL_SKIPPED(...: blocked: ...)`) on a regional block or IP ban, after
+   `AFA_SCANNER_FILL_MAX_CONSECUTIVE_FAILURES` (default 3) failed fills in a row - timeouts, 5xx,
+   rate limits, any exchange error (`circuit_open(3 consecutive fill failures, last: timeout)`) -
+   or when the scan lost its lock. A successful fill resets the count; every scan starts with a
+   closed breaker. `rest_fill_failures` counts failed fills. Stored data is still analysed.
 
 Note: 300 filled candles are enough for every indicator except EMA 200 (needs 661); such
-instruments get the `UNSTABLE_INDICATORS`/`PARTIAL_HISTORY` quality penalty. Set
-`AFA_SCANNER_FILL_CANDLES=700` (about 3 requests per series) to avoid that.
+instruments are analysed but only appear in the **PRELIMINARY** ranking (below). The scanner does
+not raise the request volume by itself; set `AFA_SCANNER_FILL_CANDLES=700` (about 3 requests per
+series) or keep longer history in the database (REST sync / stream) to get them into the main ranking.
 
 ## Eligibility for ranking
 
@@ -76,6 +87,16 @@ Read from the primary timeframe (`AFA_SCANNER_PRIMARY_TIMEFRAME`). Excluded (nev
 `not_in_include_list`, `in_exclude_list`, `below_min_quote_volume_24h`, `liquidity_unknown`
 (only when the liquidity filter is on). `NOT_SELECTED` = eligible but beyond `max_symbols` -
 not analysed, not ranked.
+
+## Main ranking and PRELIMINARY ranking
+
+An eligible instrument whose **every analysed timeframe** has enough history for all indicators
+to converge (EMA 200: 661 candles) is a `CANDIDATE` and gets `rank` in the **main ranking**.
+Otherwise it is `PRELIMINARY`: analysed and scored, but ranked separately (`preliminary_rank`,
+`rank` = null, `summary.top_preliminary`), with `preliminary_reasons` such as
+`partial_history(1h: 300 < 661 candles)`, `indicators_not_converged(4h)`,
+`insufficient_history(1d: 40 candles)` or `no_data(1d)`. The two rankings are never mixed:
+`GET /scanner/results` returns the main ranking by default, `?status=PRELIMINARY` the other one.
 
 ## Conditions (observations only)
 
@@ -110,9 +131,18 @@ score = 100 × Σ(weight_i × component_i) / Σ weight_i × quality_factor      
 
 `quality_factor` (≤ 1, multiplicative; data problems can only lower a score): unconverged
 indicators ×0.8, gaps ×0.8, partial history ×0.9, each stale other timeframe ×0.9, each other
-timeframe without a usable trend ×0.9. Every result returns each component's value, weight,
-points and explanation, the factor and its reasons. Weights: `AFA_SCANNER_WEIGHTS` (JSON, partial
-overrides merge with the defaults).
+timeframe without a usable trend ×0.9; other primary-timeframe warnings have an explicit policy
+(`WARNING_PENALTIES` in `ranking.py`: e.g. invalid/misaligned candles ×0.9, candles in the
+future ×0.8, duplicates ×0.95; removed open candle, undefined RSI/VWAP ×1.0) and **unknown**
+warning codes get ×0.9 (`UNRECOGNISED_WARNING:<code>`), so a new warning can never leave a score
+unchanged by accident. Every result returns each component's value, weight, points and
+explanation, the factor and its reasons. Weights: `AFA_SCANNER_WEIGHTS` (JSON, partial overrides
+merge with the defaults).
+
+Guards: every component is clamped to 0..1; NaN, ±infinity or non-numeric inputs are treated as
+missing (component 0, never 1) and add `INVALID_INPUT:<field>` ×0.8; a negative zone distance
+counts as "at the zone"; weights must cover all components, be finite, ≥ 0 and not all zero
+(`ValueError` otherwise); the final score is checked to be finite and within 0..100.
 
 Why this is not a signal: the components only measure how pronounced past conditions are. A high
 score says "this market currently shows strong, consistent, well-documented conditions worth a
@@ -125,11 +155,32 @@ evaluated these scores (that is a later stage).
 * Fills: bounded by `AFA_SCANNER_MAX_FILL_SERIES`; every request goes through the shared,
   thread-safe client-side limiter (`AFA_OKX_RATE_LIMIT_REQUESTS_PER_2S`, default 8 / 2 s - below
   OKX's limits), with the existing retry/backoff and timeouts.
-* `AFA_SCANNER_MAX_CONCURRENCY` worker tasks (default 4); no per-instrument tasks, no WebSocket
-  subscriptions. Timeouts per instrument and per scan; cooperative cancellation.
-* One scan per exchange at a time (advisory lock across processes on PostgreSQL); manual runs
-  have a cooldown (`AFA_SCANNER_MIN_RUN_INTERVAL_SECONDS`, 60 s). Only the latest
-  `AFA_SCANNER_KEEP_RUNS` scan runs are kept (scan records only - market data is never deleted).
+* Threads: each scan has its own pool of at most `AFA_SCANNER_MAX_CONCURRENCY` threads (default
+  4) - a hard limit, also when instruments time out. No WebSocket subscriptions.
+* Cancellation is cooperative (`app/market_data/cancellation.py`): the analysis thread checks
+  its token between timeframes and stages, the HTTP layer checks it before every attempt, after
+  every response (a late response is dropped, not stored) and during retry back-off sleeps.
+  Python cannot kill a thread or abort an httpx request already on the wire: such a request ends
+  within `AFA_REQUEST_TIMEOUT_SECONDS`, and the worker does not start another instrument until
+  that thread has really finished.
+* Instrument timeout (`AFA_SCANNER_INSTRUMENT_TIMEOUT_SECONDS`): the instrument becomes `ERROR`,
+  its thread is cancelled and its late result discarded. Scan timeout
+  (`AFA_SCANNER_SCAN_TIMEOUT_SECONDS`), cancel and a lost lock stop the whole scan; the run is
+  stored with `stop_reason` (`cancelled_by_user`, `scan_timeout`, `advisory_lock_lost`,
+  `task_cancelled`) and partial results (`scan_stopped_before_analysis(...)`,
+  `analysis_interrupted(...)`).
+* One scan per exchange at a time (advisory lock across processes on PostgreSQL). The lock and the
+  in-process busy flag are released only after every thread of the scan has ended, so a new scan
+  never overlaps an old one. A running scan checks its lock every `AFA_SCANNER_LOCK_CHECK_SECONDS`
+  (5 s); if the lock connection is lost the scan stops immediately, makes no further REST fills
+  and is stored as failed. Honest limit: between the loss and its detection (at most one check
+  interval) another process may already have started a scan; the check shortens that window, it
+  cannot close it.
+* Manual runs have a cooldown (`AFA_SCANNER_MIN_RUN_INTERVAL_SECONDS`, 60 s); forced universe
+  refreshes have their own (`AFA_SCANNER_UNIVERSE_REFRESH_COOLDOWN_SECONDS`, 300 s, counted from
+  the last exchange fetch). Only the latest `AFA_SCANNER_KEEP_RUNS` scan runs are kept (scan
+  records only - market data is never deleted). Rows left in `running` by a crashed process are
+  marked `failed` (`interrupted: ...`) when the next scan of that exchange takes the lock.
 
 Measured live (OKX, 3 timeframes): 10 instruments with fresh data - 2 requests, 1.2 s; 50
 instruments with 120 series filled - 242 requests in 61 s (~4 requests/s), 0 rate-limit responses,
@@ -137,16 +188,19 @@ instruments with 120 series filled - 242 requests in 61 s (~4 requests/s), 0 rat
 
 ## API
 
-There is **no authentication** in this API yet. `POST` endpoints trigger read-only exchange
-requests (bounded as above); expose the API only on a trusted network.
+> **Security: there is no authentication in this API yet.** `POST /scanner/run`,
+> `POST /scanner/cancel` and `GET /scanner/universe?refresh=true` trigger read-only exchange
+> requests (bounded as above). Run the API **only on localhost** (docker-compose publishes it on
+> `127.0.0.1:8000`) or behind a reverse proxy that authenticates callers. Never expose it
+> directly to the internet.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /scanner/universe[?refresh=true]` | eligible instruments with approximate liquidity, excluded instruments with reasons |
+| `GET /scanner/universe[?refresh=true]` | eligible instruments with approximate liquidity, excluded instruments with reasons; a forced refresh during its cooldown is 429 with `Retry-After` |
 | `GET /scanner/status` | idle/running/cancelling, progress, latest run |
-| `GET /scanner/results[?status=CANDIDATE|EXCLUDED|ERROR|NOT_SELECTED|ALL&condition=STRONG_TREND&limit=50]` | latest finished scan: summary + ranked results |
+| `GET /scanner/results[?status=CANDIDATE|PRELIMINARY|EXCLUDED|ERROR|NOT_SELECTED|ALL&condition=STRONG_TREND&limit=50]` | latest finished scan: summary + main ranking (default) or the preliminary ranking |
 | `GET /scanner/results/{exchange}/{symbol}` | one instrument from the latest finished scan |
-| `POST /scanner/run` | start a scan (202); 409 while one runs, 429 during the cooldown, 422 invalid parameters |
+| `POST /scanner/run` | start a scan (202); 409 while one runs, 429 during a cooldown (`scan_cooldown`, `universe_refresh_cooldown`), 422 invalid parameters or limits exceeded |
 | `POST /scanner/cancel` | cancel the running scan (202) or 409 |
 
 ```bash
@@ -160,7 +214,12 @@ curl http://127.0.0.1:8000/scanner/results/okx/BTC-USDT-SWAP
 `POST /scanner/run` body (all optional): `timeframes`, `primary_timeframe`, `max_symbols`,
 `min_candles`, `max_staleness_bars`, `min_quote_volume_24h`, `min_atr_percent`,
 `max_atr_percent`, `allowed_conditions`, `include_symbols`, `exclude_symbols`, `fill_missing`,
-`max_fill_series`, `refresh_universe`. Unknown fields are rejected.
+`max_fill_series`, `refresh_universe`. Unknown fields are rejected. Validation (422): the same
+rules as the settings; `include_symbols` / `exclude_symbols` at most 500 entries in the
+exchange's perpetual format (`BTC-USDT-SWAP` on OKX); `max_staleness_bars` in (0, 50]; numbers
+finite. A request can only **lower** the configured cost limits - `max_symbols` and
+`max_fill_series` up to the configured values, no more timeframes than configured, and
+`fill_missing` cannot be switched on when the configuration disables it.
 
 CLI: `python -m app.scanner universe [--refresh]`, `python -m app.scanner run [--max-symbols N]
 [--timeframes 1h,4h,1d] [--symbols A,B] [--no-fill] [--max-fill-series N]`,
@@ -179,14 +238,17 @@ CLI: `python -m app.scanner universe [--refresh]`, `python -m app.scanner run [-
 | `TIMEFRAMES` / `PRIMARY_TIMEFRAME` | 1h,4h,1d / 1h | analysed timeframes / ranking timeframe |
 | `CANDLES` | 1000 | analysis window per timeframe |
 | `MIN_CANDLES` | 200 | minimum primary-timeframe history |
-| `MAX_STALENESS_BARS` | 2 | primary timeframe freshness limit |
+| `MAX_STALENESS_BARS` | 2 | primary timeframe freshness limit (0 < x ≤ 50) |
 | `MIN_QUOTE_VOLUME_24H` | 0 (off) | approximate USDT turnover filter |
 | `MIN_ATR_PERCENT` / `MAX_ATR_PERCENT` | unset | volatility filter |
 | `ALLOWED_CONDITIONS` | empty (all) | keep only instruments with one of these |
-| `INCLUDE_SYMBOLS` / `EXCLUDE_SYMBOLS` | empty | explicit lists |
+| `INCLUDE_SYMBOLS` / `EXCLUDE_SYMBOLS` | empty | explicit lists (≤ 500, exchange symbol format) |
 | `UNIVERSE_TTL_SECONDS` | 3600 | instrument list refresh |
+| `UNIVERSE_REFRESH_COOLDOWN_SECONDS` | 300 | minimum time between forced refreshes (0..86400) |
 | `FILL_MISSING` / `MAX_FILL_SERIES` / `FILL_CANDLES` | true / 60 / 300 | REST fill policy |
+| `FILL_MAX_CONSECUTIVE_FAILURES` | 3 | circuit breaker: failed fills in a row before filling stops (1..100) |
 | `INSTRUMENT_TIMEOUT_SECONDS` / `SCAN_TIMEOUT_SECONDS` | 120 / 1800 | timeouts |
+| `LOCK_CHECK_SECONDS` | 5 | advisory-lock check interval while scanning (0.1..300) |
 | `KEEP_RUNS` | 50 | stored scan runs |
 | `WEIGHTS` | see ranking | JSON, partial overrides allowed |
 
@@ -198,10 +260,19 @@ liquidity/volatility/condition filters are off by default.
 * Scores are heuristic and unvalidated; thresholds are conventional, not optimized.
 * Liquidity is an approximation from one exchange's 24h tickers; Binance liquidity is unavailable.
 * `max_symbols` keeps the most liquid instruments - less liquid ones are not analysed (`NOT_SELECTED`).
-* A worker thread that times out keeps running in the background until its REST call returns
-  (its result is discarded); cancellation takes effect between instruments.
-* Scans started from the API run inside the API process; with several workers the advisory lock
-  prevents parallel scans, but progress of a scan in another worker is visible only through the
-  stored run (`latest_run`).
-* Freshly filled instruments have 300 candles (EMA 200 unstable) unless `FILL_CANDLES` is raised.
+* A thread blocked inside one HTTP request (or a slow database call) cannot be interrupted; it
+  ends within the request timeout. Until then its worker slot stays occupied and the scan (and its
+  lock) waits for it - by design, so that no thread outlives its scan.
+* Lost-lock detection is periodic (see above), not instantaneous.
+* Several API workers (uvicorn `--workers N`): the advisory lock prevents parallel scans, but the
+  manual-run cooldown, `POST /scanner/cancel` and the periodic loop are per process (cancel works
+  only in the worker that runs the scan); progress of a scan in another worker is visible only
+  through the stored run (`latest_run`). Run one API worker, or the CLI, for scans.
+* The client-side rate limiter is per adapter instance / process; the stream process has its own.
+  Several processes together can exceed the intended request rate.
+* Freshly filled instruments have 300 candles (EMA 200 unstable) and are therefore PRELIMINARY
+  unless `FILL_CANDLES` is raised or longer history is stored.
+* A malformed ticker response makes liquidity unknown for the whole universe of that refresh.
+* `/scanner/status` and `/scanner/results` load the stored run JSON (about 7.5 KiB per analysed
+  instrument).
 * No authentication (see API).

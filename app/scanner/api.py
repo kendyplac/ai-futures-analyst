@@ -1,6 +1,11 @@
-"""Scanner API. NOTE: like the rest of this API there is no authentication yet; POST /scanner/run
-triggers read-only exchange requests (bounded by cooldown, budget and rate limits). Expose the API
-only on a trusted network until authentication exists."""
+"""Scanner API.
+
+SECURITY: like the rest of this API there is no authentication yet. ``POST /scanner/run``,
+``POST /scanner/cancel`` and ``GET /scanner/universe?refresh=true`` trigger read-only exchange
+requests (bounded by cooldowns, the configured limits, the fill budget and rate limits). Run the
+API ONLY on localhost (docker-compose publishes it on 127.0.0.1) or behind a protected reverse
+proxy that authenticates callers. Never expose it directly to the internet.
+"""
 
 from functools import lru_cache
 from typing import Annotated, Any, Literal
@@ -8,9 +13,10 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from app.config import get_settings
+from app.config.settings import SCANNER_MAX_SYMBOL_LIST, SUPPORTED_TIMEFRAMES
 from app.database import get_engine
 from app.market_data.errors import ExchangeError
 from app.scanner.conditions import ALL_CONDITIONS
@@ -19,8 +25,9 @@ from app.scanner.service import (
     ScanCooldownError,
     ScannerService,
     create_scanner_service,
-    scan_params,
+    manual_scan_params,
 )
+from app.scanner.universe import RefreshCooldownError
 
 router = APIRouter(prefix="/scanner", tags=["scanner"])
 
@@ -44,24 +51,35 @@ def _no_db() -> JSONResponse:
     return _error(503, "database_not_configured", "No database is configured.")
 
 
-class RunRequest(BaseModel):
-    """Optional overrides of the AFA_SCANNER_* defaults for one scan (validated like the settings)."""
+_Short = Annotated[str, StringConstraints(max_length=40)]
 
-    model_config = ConfigDict(extra="forbid")
-    timeframes: list[str] | None = None
-    primary_timeframe: str | None = None
+
+class RunRequest(BaseModel):
+    """Optional overrides of the AFA_SCANNER_* defaults for one scan.
+
+    Validated like the settings, then checked against them: a request may lower the configured
+    cost limits (max_symbols, max_fill_series, number of timeframes, fill_missing) but never raise them.
+    """
+
+    model_config = ConfigDict(extra="forbid")  # NaN / inf are rejected by the Settings checks (422)
+    timeframes: list[_Short] | None = Field(None, max_length=len(SUPPORTED_TIMEFRAMES))
+    primary_timeframe: _Short | None = None
     max_symbols: int | None = None
     min_candles: int | None = None
     max_staleness_bars: float | None = None
     min_quote_volume_24h: float | None = None
     min_atr_percent: float | None = None
     max_atr_percent: float | None = None
-    allowed_conditions: list[str] | None = None
-    include_symbols: list[str] | None = None
-    exclude_symbols: list[str] | None = None
+    allowed_conditions: list[_Short] | None = Field(None, max_length=len(ALL_CONDITIONS))
+    include_symbols: list[_Short] | None = Field(None, max_length=SCANNER_MAX_SYMBOL_LIST)
+    exclude_symbols: list[_Short] | None = Field(None, max_length=SCANNER_MAX_SYMBOL_LIST)
     fill_missing: bool | None = None
     max_fill_series: int | None = None
     refresh_universe: bool = False
+
+
+def _cooldown(category: str, message: str, retry_after: float) -> JSONResponse:
+    return _error(429, category, message, headers={"Retry-After": str(int(retry_after) + 1)})
 
 
 @router.get("/universe")
@@ -71,6 +89,8 @@ def universe(refresh: bool = False, scanner: ScannerService | None = Depends(get
         return _no_db()
     try:
         snap = scanner.universe.get(refresh=refresh)
+    except RefreshCooldownError as exc:
+        return _cooldown("universe_refresh_cooldown", str(exc), exc.retry_after)
     except ExchangeError as exc:
         return _error(503, exc.category.value, exc.public_message)
     return JSONResponse(content=jsonable_encoder({
@@ -90,12 +110,13 @@ def status(scanner: ScannerService | None = Depends(get_scanner)) -> Any:
 
 @router.get("/results")
 def results(
-    status: Literal["CANDIDATE", "EXCLUDED", "ERROR", "NOT_SELECTED", "ALL"] = "CANDIDATE",
+    status: Literal["CANDIDATE", "PRELIMINARY", "EXCLUDED", "ERROR", "NOT_SELECTED", "ALL"] = "CANDIDATE",
     condition: Annotated[str | None, Query(description="only results with this condition")] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     scanner: ScannerService | None = Depends(get_scanner),
 ) -> Any:
-    """Results of the latest finished scan, ranked (candidates first)."""
+    """Results of the latest finished scan. CANDIDATE = main ranking (converged indicators only);
+    PRELIMINARY = separate ranking of instruments with partial history / unconverged indicators."""
     if scanner is None:
         return _no_db()
     if condition is not None and condition not in ALL_CONDITIONS:
@@ -136,16 +157,23 @@ async def run(body: RunRequest | None = None, scanner: ScannerService | None = D
     body = body or RunRequest()
     overrides = body.model_dump(exclude={"refresh_universe"}, exclude_none=True)
     try:
-        params = scan_params(get_settings(), **overrides)
-    except (ValidationError, ValueError) as exc:
+        params = manual_scan_params(get_settings(), **overrides)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        return _error(422, "invalid_scan_parameters", str(first.get("msg", exc))[:300])
+    except ValueError as exc:
         return _error(422, "invalid_scan_parameters", str(exc).splitlines()[0][:300])
+    if body.refresh_universe:
+        wait = scanner.universe.refresh_retry_after()
+        if wait > 0:
+            return _cooldown("universe_refresh_cooldown", f"instrument list was fetched recently; retry after {wait:.0f}s",
+                             wait)
     try:
         run_id = await scanner.start(params, refresh_universe=body.refresh_universe)
     except ScanBusyError as exc:
         return _error(409, "scan_running", str(exc))
     except ScanCooldownError as exc:
-        return _error(429, "scan_cooldown", f"manual scans are limited; {exc}",
-                      headers={"Retry-After": str(int(exc.retry_after) + 1)})
+        return _cooldown("scan_cooldown", f"manual scans are limited; {exc}", exc.retry_after)
     return JSONResponse(status_code=202, content={"run_id": run_id, "status": "running",
                                                   "status_url": "/scanner/status", "results_url": "/scanner/results"})
 

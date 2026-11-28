@@ -75,25 +75,55 @@ def validate_contract(exchange: str, contract: Any) -> str | None:
     return None
 
 
+class RefreshCooldownError(Exception):
+    """A forced refresh was requested too soon after the previous exchange request."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__(f"instrument list was fetched recently; retry after {retry_after:.0f}s")
+        self.retry_after = retry_after
+
+
 class UniverseService:
-    """Caches the eligible universe for ``ttl_seconds``; thread-safe; one refresh at a time."""
+    """Caches the eligible universe for ``ttl_seconds``; thread-safe; one refresh at a time.
+
+    A forced refresh (``refresh=True``) is allowed at most once per ``refresh_cooldown_seconds``
+    (measured from the previous exchange fetch), so an unauthenticated caller cannot turn the
+    endpoint into a stream of exchange requests.
+    """
 
     def __init__(self, adapter: ExchangeAdapter, ttl_seconds: float, *,
                  clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-                 monotonic: Callable[[], float] = time.monotonic) -> None:
+                 monotonic: Callable[[], float] = time.monotonic,
+                 refresh_cooldown_seconds: float = 0.0) -> None:
         self._adapter = adapter
         self._ttl = ttl_seconds
         self._clock = clock
         self._monotonic = monotonic
+        self._refresh_cooldown = refresh_cooldown_seconds
         self._lock = threading.Lock()
         self._cached: UniverseSnapshot | None = None
         self._cached_at = 0.0
 
+    def refresh_retry_after(self) -> float:
+        """Seconds until a forced refresh is allowed again (0 = allowed now)."""
+        with self._lock:
+            return self._retry_after_locked()
+
+    def _retry_after_locked(self) -> float:
+        if self._cached is None or self._refresh_cooldown <= 0:
+            return 0.0
+        return max(0.0, self._refresh_cooldown - (self._monotonic() - self._cached_at))
+
     def get(self, *, refresh: bool = False) -> UniverseSnapshot:
+        """Cached snapshot; ``refresh=True`` forces a fetch or raises RefreshCooldownError."""
         with self._lock:
             fresh = self._cached is not None and self._monotonic() - self._cached_at < self._ttl
             if fresh and not refresh:
                 return self._cached  # type: ignore[return-value]
+            if refresh:
+                wait = self._retry_after_locked()
+                if wait > 0:
+                    raise RefreshCooldownError(wait)
             snap = self._discover()
             self._cached, self._cached_at = snap, self._monotonic()
             return snap

@@ -29,7 +29,7 @@ UP, DOWN, FLAT = "UPP-USDT-SWAP", "DWN-USDT-SWAP", "FLT-USDT-SWAP"
 
 def seed_full(engine, symbol, closes_1h, closes_4h=None):
     seed(engine, symbol, closes_1h, H1)
-    seed(engine, symbol, closes_4h if closes_4h is not None else closes_1h[-400:], H4)
+    seed(engine, symbol, closes_4h if closes_4h is not None else closes_1h, H4)  # full history: converged
 
 
 def by_symbol(engine, svc):
@@ -85,7 +85,9 @@ def test_rest_fill_within_budget(stream_engine):
     filled = [x for x in syms if "FILLED_FROM_REST(1h)" in res[x]["warnings"]]
     skipped = [x for x in syms if any(w.startswith("FILL_SKIPPED(1h: budget exhausted") for w in res[x]["warnings"])]
     assert len(filled) == 2 and len(skipped) == 1
-    assert all(res[x]["status"] == "CANDIDATE" for x in filled)
+    # 300 filled candles < 661 needed for EMA 200: analysed, but only in the separate PRELIMINARY ranking
+    assert all(res[x]["status"] == "PRELIMINARY" and res[x]["rank"] is None and res[x]["preliminary_rank"] >= 1
+               and res[x]["preliminary_reasons"][0] == "partial_history(1h: 300 < 661 candles)" for x in filled)
     assert res[skipped[0]]["exclusion_reasons"] == ["no_data(1h)"]
 
 
@@ -277,6 +279,8 @@ def test_performance_synthetic_universe(stream_engine):
     out = run_scan(svc, s)
     took = time.perf_counter() - t0
     assert out["status"] == "completed" and out["summary"]["instruments_analyzed"] == 60
-    assert out["summary"]["instruments_candidates"] + out["summary"]["instruments_excluded"] == 60
+    sm = out["summary"]
+    assert sm["instruments_candidates"] + sm["instruments_preliminary"] + sm["instruments_excluded"] == 60
+    assert sm["instruments_candidates"] == 0  # 250 candles: never in the main ranking
     print(f"\nPERF: 60 instruments x 1 timeframe x 250 candles in {took:.2f}s")
     assert took < 120  # generous bound; real timing is printed

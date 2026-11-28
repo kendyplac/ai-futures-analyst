@@ -142,3 +142,75 @@ def test_no_trading_vocabulary_in_results(api):
     body = client.get("/scanner/results", params={"status": "ALL"}).json()
     text = json.dumps({k: v for k, v in body.items() if k != "summary"}).lower()
     assert all(w not in text for w in ('"buy"', '"sell"', "order", '"long"', '"short"', "take_profit", "stop_loss"))
+
+
+# ------------------------------------------------------------------ audit fixes (M3, M6)
+
+def test_universe_refresh_has_a_cooldown(api):
+    client, svc = api
+    first = client.get("/scanner/universe", params={"refresh": "true"})
+    assert first.status_code == 200
+    calls = svc.universe._adapter.list_calls
+    for _ in range(5):
+        r = client.get("/scanner/universe", params={"refresh": "true"})
+        assert r.status_code == 429 and r.json()["error"]["category"] == "universe_refresh_cooldown"
+        assert 1 <= int(r.headers["Retry-After"]) <= 301
+    assert svc.universe._adapter.list_calls == calls  # no exchange request while cooling down
+    assert client.get("/scanner/universe").status_code == 200  # cached reads still work
+    r = client.post("/scanner/run", json={"refresh_universe": True})
+    assert r.status_code == 429 and r.json()["error"]["category"] == "universe_refresh_cooldown"
+
+
+@pytest.mark.parametrize("body", [
+    {"include_symbols": [f"S{i}-USDT-SWAP" for i in range(501)]},  # list too long
+    {"exclude_symbols": [f"S{i}-USDT-SWAP" for i in range(501)]},
+    {"include_symbols": ["'; DROP TABLE market_candles; --"]},  # not a symbol
+    {"include_symbols": ["BTCUSDT"]},  # Binance format on an OKX scanner
+    {"include_symbols": ["X" * 41]},
+    {"timeframes": ["1h"] * 7},
+    {"allowed_conditions": ["BULLISH_TREND"] * 100},
+    {"max_staleness_bars": 51}, {"max_staleness_bars": 1e308}, {"max_staleness_bars": 0},
+    {"max_symbols": 51},  # above the configured AFA_SCANNER_MAX_SYMBOLS=50
+    {"max_fill_series": 61},  # above the configured 60
+    {"max_fill_series": 2001},
+    {"fill_missing": True},  # the fixture's configuration has fill_missing=false
+    {"timeframes": ["1h", "4h"], "primary_timeframe": "1h"},  # more timeframes than configured (1)
+])
+def test_run_rejects_oversized_or_config_widening_requests(api, body):
+    client, svc = api
+    r = client.post("/scanner/run", json=body)
+    assert r.status_code == 422, r.text
+    assert svc.state.status == "idle"  # nothing was started
+
+
+def test_run_rejects_non_finite_numbers(api):
+    client, _ = api
+    for raw in ('{"min_atr_percent": NaN}', '{"max_staleness_bars": Infinity}', '{"min_quote_volume_24h": -Infinity}'):
+        r = client.post("/scanner/run", content=raw, headers={"content-type": "application/json"})
+        assert r.status_code == 422, raw
+
+
+def test_run_accepts_requests_within_the_configured_limits(api):
+    client, _ = api
+    r = client.post("/scanner/run", json={"max_symbols": 50, "max_fill_series": 0, "max_staleness_bars": 50,
+                                           "include_symbols": [UP.lower()], "timeframes": ["1h"]})
+    assert r.status_code == 202, r.text
+    wait_idle(client)
+
+
+def test_preliminary_results_are_listed_separately(api, stream_engine):
+    client, _ = api
+    seed(stream_engine, "PRE-USDT-SWAP", trend_closes(300, 3.0), H1)
+    from app.scanner.universe import UniverseService
+
+    client.app.dependency_overrides[get_scanner]().universe = UniverseService(
+        ScanAdapter([c(UP), c("PRE-USDT-SWAP")], tickers={UP: (100.0, 50)}), 3600)
+    assert client.post("/scanner/run").status_code == 202
+    wait_idle(client)
+    main = client.get("/scanner/results").json()
+    pre = client.get("/scanner/results", params={"status": "PRELIMINARY"}).json()
+    assert [r["instrument"] for r in main["results"]] == [UP]
+    assert [r["instrument"] for r in pre["results"]] == ["PRE-USDT-SWAP"]
+    assert pre["results"][0]["rank"] is None and pre["results"][0]["preliminary_rank"] == 1
+    assert pre["results"][0]["preliminary_reasons"][0] == "partial_history(1h: 300 < 661 candles)"
+    assert main["summary"]["instruments_preliminary"] == 1

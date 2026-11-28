@@ -43,7 +43,8 @@ def main(argv: list[str] | None = None) -> int:
             print("no finished scan", file=sys.stderr)
             return 1
         print(json.dumps({"run_id": run.id, "summary": run.summary,
-                          "results": [{k: x.get(k) for k in ("rank", "instrument", "status", "score", "exclusion_reasons")}
+                          "results": [{k: x.get(k) for k in ("rank", "preliminary_rank", "instrument", "status", "score",
+                                                             "exclusion_reasons", "preliminary_reasons")}
                                       | {"conditions": [c["condition"] for c in x.get("conditions", [])]}
                                       for x in (run.results or [])[: args.limit]]}, indent=2, default=str))
         return 0

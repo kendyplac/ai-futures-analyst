@@ -192,10 +192,23 @@ def test_scanner_env_overrides(monkeypatch):
     {"scanner_min_atr_percent": 2, "scanner_max_atr_percent": 1}, {"scanner_allowed_conditions": ["BUY_NOW"]},
     {"scanner_weights": {"profit": 1}}, {"scanner_weights": {k: 0 for k in COMPONENTS}},
     {"scanner_weights": {"structure": -1}}, {"scanner_interval_seconds": 10}, {"scanner_universe_ttl_seconds": 1},
+    # audit fixes: bounded lists, symbol format, staleness range, finite numbers, new knobs
+    {"scanner_include_symbols": [f"S{i}-USDT-SWAP" for i in range(501)]}, {"scanner_include_symbols": ["a b"]},
+    {"scanner_exclude_symbols": ["BTCUSDT"]}, {"scanner_max_staleness_bars": 50.5},
+    {"scanner_max_staleness_bars": float("nan")}, {"scanner_min_quote_volume_24h": float("inf")},
+    {"scanner_instrument_timeout_seconds": float("inf")}, {"scanner_fill_max_consecutive_failures": 0},
+    {"scanner_lock_check_seconds": 0}, {"scanner_universe_refresh_cooldown_seconds": -1},
 ])
 def test_invalid_scanner_settings(kw):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **kw)
+
+
+def test_scanner_symbol_lists_accept_the_exchange_format():
+    s = Settings(_env_file=None, scanner_include_symbols="btc-usdt-swap, ETH-USDT-SWAP,btc-usdt-swap")
+    assert s.scanner_include_symbols == ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
+    b = Settings(_env_file=None, scanner_exchange="binance_usdm", scanner_include_symbols=["BTCUSDT"])
+    assert b.scanner_include_symbols == ["BTCUSDT"]
 
 
 # ------------------------------------------------------------- rate limiter

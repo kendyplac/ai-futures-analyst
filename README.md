@@ -350,5 +350,11 @@ curl 'http://127.0.0.1:8000/scanner/results?limit=10'
 The universe comes from the exchange's live instrument list (active USDT crypto perpetuals only,
 every exclusion reason recorded). Stored candles are analysed with the Stage 5 engine; missing
 data is filled via REST within a per-scan budget and the shared rate limiter. Results contain
-descriptive conditions and an attention score with every component explained. Details,
-formulas, settings and limitations: [docs/SCANNER.md](docs/SCANNER.md).
+descriptive conditions and an attention score with every component explained. Instruments with
+partial history / unconverged indicators are listed in a separate PRELIMINARY ranking
+(`/scanner/results?status=PRELIMINARY`), never mixed into the main one. Details, formulas,
+settings and limitations: [docs/SCANNER.md](docs/SCANNER.md).
+
+> **Security:** the API has no authentication yet. Run it only on localhost (docker-compose binds
+> `127.0.0.1:8000`) or behind a reverse proxy that authenticates callers - never expose it
+> directly to the internet. `POST /scanner/run` can only lower the configured scan limits.

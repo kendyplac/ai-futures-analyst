@@ -10,6 +10,7 @@ e.g. ``AFA_HISTORY_LOOKBACK_DAYS='{"1m": 1}'`` (missing keys keep their defaults
 """
 
 import math
+import re
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -17,6 +18,11 @@ from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 SUPPORTED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
+
+# Scanner input bounds (also applied to POST /scanner/run, which is validated through these settings).
+SCANNER_MAX_SYMBOL_LIST = 500  # include / exclude lists
+SCANNER_MAX_STALENESS_BARS = 50.0
+_SYMBOL_SHAPE = re.compile(r"[A-Z0-9]{1,30}(-[A-Z0-9]{1,30}){0,3}")
 MAX_SYMBOLS = 100
 
 # Starting point only. Whether each symbol exists / is an active USDT perpetual
@@ -112,6 +118,9 @@ class Settings(BaseSettings):
     scanner_fill_candles: int = 300  # candles requested per filled series (1 OKX request)
     scanner_instrument_timeout_seconds: float = 120.0
     scanner_scan_timeout_seconds: float = 1800.0
+    scanner_fill_max_consecutive_failures: int = 3  # circuit breaker: stop REST fills after N failures in a row
+    scanner_lock_check_seconds: float = 5.0  # how often a running scan verifies its PostgreSQL advisory lock
+    scanner_universe_refresh_cooldown_seconds: int = 300  # min. time between forced instrument-list refreshes
     scanner_keep_runs: int = 50  # stored scan runs; older RUN records (not market data) are pruned
     scanner_weights: dict[str, float] = dict(DEFAULT_SCANNER_WEIGHTS)  # partial overrides merge with defaults
 
@@ -237,7 +246,13 @@ class Settings(BaseSettings):
     @field_validator("scanner_include_symbols", "scanner_exclude_symbols")
     @classmethod
     def _upper_symbols(cls, value: list[str]) -> list[str]:
-        return list(dict.fromkeys(s.strip().upper() for s in value))
+        if len(value) > SCANNER_MAX_SYMBOL_LIST:
+            raise ValueError(f"at most {SCANNER_MAX_SYMBOL_LIST} symbols per list")
+        symbols = list(dict.fromkeys(s.strip().upper() for s in value))
+        bad = [s for s in symbols if not _SYMBOL_SHAPE.fullmatch(s)]
+        if bad:
+            raise ValueError(f"invalid symbol format {[b[:40] for b in bad[:5]]}")
+        return symbols
 
     @field_validator("scanner_allowed_conditions")
     @classmethod
@@ -272,7 +287,13 @@ class Settings(BaseSettings):
             (1 <= self.scanner_max_symbols <= 500, "scanner_max_symbols must be 1..500"),
             (30 <= self.scanner_candles <= 1500, "scanner_candles must be 30..1500"),
             (30 <= self.scanner_min_candles <= self.scanner_candles, "scanner_min_candles must be 30..scanner_candles"),
-            (self.scanner_max_staleness_bars > 0, "scanner_max_staleness_bars must be > 0"),
+            (0 < self.scanner_max_staleness_bars <= SCANNER_MAX_STALENESS_BARS,
+             f"scanner_max_staleness_bars must be > 0 and <= {SCANNER_MAX_STALENESS_BARS:g}"),
+            (all(math.isfinite(x) for x in (self.scanner_min_quote_volume_24h, self.scanner_instrument_timeout_seconds,
+                                            self.scanner_scan_timeout_seconds, self.scanner_lock_check_seconds)
+                 if x is not None)
+             and all(x is None or math.isfinite(x) for x in (self.scanner_min_atr_percent, self.scanner_max_atr_percent)),
+             "scanner numeric settings must be finite"),
             (self.scanner_min_quote_volume_24h >= 0, "scanner_min_quote_volume_24h must be >= 0"),
             (self.scanner_min_atr_percent is None or self.scanner_min_atr_percent >= 0, "scanner_min_atr_percent must be >= 0"),
             (self.scanner_max_atr_percent is None or self.scanner_max_atr_percent > 0, "scanner_max_atr_percent must be > 0"),
@@ -283,7 +304,18 @@ class Settings(BaseSettings):
             (30 <= self.scanner_fill_candles <= 1500, "scanner_fill_candles must be 30..1500"),
             (self.scanner_instrument_timeout_seconds > 0 and self.scanner_scan_timeout_seconds > 0, "scanner timeouts must be > 0"),
             (1 <= self.scanner_keep_runs <= 10000, "scanner_keep_runs must be 1..10000"),
+            (1 <= self.scanner_fill_max_consecutive_failures <= 100, "scanner_fill_max_consecutive_failures must be 1..100"),
+            (0.1 <= self.scanner_lock_check_seconds <= 300, "scanner_lock_check_seconds must be 0.1..300"),
+            (0 <= self.scanner_universe_refresh_cooldown_seconds <= 86400,
+             "scanner_universe_refresh_cooldown_seconds must be 0..86400"),
         ]
+        from app.scanner.universe import SYMBOL_PATTERNS  # local import: avoid a config -> scanner cycle
+
+        pattern = SYMBOL_PATTERNS.get(self.scanner_exchange)
+        if pattern is not None:
+            bad = [s for s in (*self.scanner_include_symbols, *self.scanner_exclude_symbols) if not pattern.match(s)]
+            if bad:
+                checks.append((False, f"symbols do not match the {self.scanner_exchange} perpetual format: {bad[:5]}"))
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))

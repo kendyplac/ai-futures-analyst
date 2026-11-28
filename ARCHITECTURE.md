@@ -169,3 +169,11 @@ Dependencies: scanner -> technical_analysis -> market_data -> database. It reuse
 adapters (shared, now thread-safe rate limiter), `MarketDataService.recover_recent` for fills,
 `build_series`/`analyze_series`/`compare_timeframes` for analysis and `SingleInstanceLock` for
 "one scan per exchange". No WebSocket subscriptions, no orders, no signals.
+
+Concurrency model (after the Stage 6 audit): one `ThreadPoolExecutor(max_workers=max_concurrency)`
+per scan (hard thread limit), cooperative cancellation through `market_data/cancellation.py`
+(a thread-local `CancelToken` checked by the scanner between stages and by `HttpExchangeAdapter`
+before each attempt, after each response and during back-off; a no-op for code that installs no
+token), scan guards released only after the executor has shut down, a periodic advisory-lock
+check, and a per-scan fill circuit breaker. Results are split into the main ranking (converged
+indicators on every timeframe) and a separate PRELIMINARY ranking.
