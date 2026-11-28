@@ -17,6 +17,7 @@ from app.market_data.api import close_adapters, router as market_router
 from app.market_data.stream.api import router as stream_router
 from app.technical_analysis.api import router as analysis_router
 from app.scanner.api import router as scanner_router
+from app.derivatives.api import router as derivatives_router
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(stream_router)
     app.include_router(analysis_router)
     app.include_router(scanner_router)
+    app.include_router(derivatives_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health(engine: Engine | None = Depends(get_engine)) -> HealthResponse:

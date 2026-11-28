@@ -43,6 +43,9 @@ from app.market_data.models import (
     ConnectivityReport,
     ContractInfo,
     FundingRate,
+    FundingRateSettlement,
+    FundingRateSnapshot,
+    FundingRateSnapshotBatch,
     MarkPrice,
     OpenInterest,
     Ticker,
@@ -88,6 +91,14 @@ def _dec(value: Any, field: str) -> Decimal:
 
 def _opt_dec(value: Any, field: str) -> Decimal | None:
     return None if value in ("", None) else _dec(value, field)
+
+
+def _required(row: dict[str, Any], name: str) -> Any:
+    """A required field: absent, null or empty string is 'missing' (never read as zero)."""
+    value = row.get(name)
+    if value in (None, ""):
+        raise KeyError(name)
+    return value
 
 
 def _opt_positive_dec(value: Any, field: str) -> Decimal | None:
@@ -348,6 +359,86 @@ class OkxSwapAdapter(HttpExchangeAdapter):
             )
         except KeyError as exc:
             raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+    # ----------------------------------------------------- funding (Stage 7.1)
+
+    FUNDING_HISTORY_MAX_LIMIT = 400  # documented maximum rows per funding-rate-history request
+
+    def fetch_funding_rates_all(self) -> FundingRateSnapshotBatch:
+        """Current funding view of every perpetual in ONE request (``instId=ANY``).
+
+        Each row is validated on its own: a malformed row is reported in ``rejected`` and does not
+        discard the valid rows. The response also contains inverse and X-Perps instruments; the
+        caller filters by its own instrument universe.
+        """
+        rows = self._rows("/api/v5/public/funding-rate", {"instId": "ANY"})
+        items: list[FundingRateSnapshot] = []
+        rejected: dict[str, str] = {}
+        for n, row in enumerate(rows):
+            inst = row.get("instId") if isinstance(row, dict) else None
+            label = inst if isinstance(inst, str) and inst else f"<row {n}>"
+            try:
+                items.append(self._funding_snapshot(row))
+            except ExchangeError as exc:
+                rejected[label] = exc.detail or exc.category.value
+        return FundingRateSnapshotBatch(items=items, rejected=rejected)
+
+    def _funding_snapshot(self, row: Any) -> FundingRateSnapshot:
+        if not isinstance(row, dict):
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "funding row is not an object")
+        try:
+            symbol = row["instId"]
+            if not isinstance(symbol, str) or not symbol:
+                raise KeyError("instId")
+            opt_ts = lambda name: _ts(row[name], name) if row.get(name) not in (None, "") else None  # noqa: E731
+            return FundingRateSnapshot(
+                exchange=self.name,
+                symbol=symbol,
+                inst_type=str(row.get("instType", "")),
+                rate=_dec(_required(row, "fundingRate"), "fundingRate"),
+                funding_time=_ts(_required(row, "fundingTime"), "fundingTime"),
+                next_funding_time=opt_ts("nextFundingTime"),
+                prev_funding_time=opt_ts("prevFundingTime"),
+                settled_rate=_opt_dec(row.get("settFundingRate"), "settFundingRate"),
+                settle_state=_opt_text(row.get("settState")),
+                method=_opt_text(row.get("method")),
+                formula_type=_opt_text(row.get("formulaType")),
+                ts=_ts(_required(row, "ts"), "ts"),
+                source="okx_rest_funding_rate",
+            )
+        except KeyError as exc:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+
+    def fetch_funding_rate_history(self, symbol: str, *, after: datetime | None = None,
+                                   limit: int = FUNDING_HISTORY_MAX_LIMIT) -> list[FundingRateSettlement]:
+        """Settled funding periods of ``symbol``, newest first, strictly EARLIER than ``after``
+        (OKX pagination cursor; None = the newest). One request; the caller pages. OKX keeps about
+        three months of funding history."""
+        if not 1 <= limit <= self.FUNDING_HISTORY_MAX_LIMIT:
+            raise ValueError(f"limit must be 1..{self.FUNDING_HISTORY_MAX_LIMIT}")
+        params: dict[str, Any] = {"instId": symbol, "limit": str(limit)}
+        if after is not None:
+            params["after"] = str(to_millis(after))
+        out = []
+        for row in self._rows("/api/v5/public/funding-rate-history", params):
+            if not isinstance(row, dict):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "funding history row is not an object")
+            try:
+                if row["instId"] != symbol:
+                    raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "funding history for another instrument")
+                out.append(FundingRateSettlement(
+                    exchange=self.name,
+                    symbol=symbol,
+                    funding_time=_ts(_required(row, "fundingTime"), "fundingTime"),
+                    rate=_dec(_required(row, "fundingRate"), "fundingRate"),
+                    realized_rate=_opt_dec(row.get("realizedRate"), "realizedRate"),
+                    method=_opt_text(row.get("method")),
+                    formula_type=_opt_text(row.get("formulaType")),
+                    source="okx_rest_funding_history",
+                ))
+            except KeyError as exc:
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {exc}") from None
+        return out
 
     def fetch_open_interest(self, symbol: str) -> OpenInterest:
         row = self._first_row(

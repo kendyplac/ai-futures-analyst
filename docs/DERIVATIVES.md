@@ -3,10 +3,57 @@
 Public, read-only derivatives market data: funding rates, open interest, long/short ratios and
 liquidations. No API keys, no orders, no signals.
 
-**Stage 7.0 (this foundation)** adds the time model, units, tables, repository, freshness and
-settings. It contains **no collectors**: nothing calls an exchange and nothing is scheduled
-(`AFA_DERIVATIVES_ENABLED=false`). Collectors follow in 7.1 (funding), 7.2 (open interest),
-7.3 (long/short), 7.4 (liquidations).
+**Stage 7.0** added the time model, units, tables, repository, freshness and settings.
+**Stage 7.1** adds the funding-rate collector (below). Open interest (7.2), long/short (7.3) and
+liquidations (7.4) are not implemented yet. Nothing is scheduled; collection is manual and disabled
+by default (`AFA_DERIVATIVES_ENABLED=false`).
+
+## Stage 7.1 - funding-rate collector (OKX)
+
+One-shot, manual, public data only (no keys). `AFA_DERIVATIVES_ENABLED=true` is required for the
+two collecting commands; nothing is scheduled and nothing runs on import.
+
+```bash
+python -m app.derivatives funding-current [--symbols BTC-USDT-SWAP,ETH-USDT-SWAP]   # estimates
+python -m app.derivatives funding-history --symbols BTC-USDT-SWAP --days 7          # settled history
+python -m app.derivatives funding-history --symbols BTC-USDT-SWAP --start 2026-11-01T00:00:00Z --end 2026-11-08T00:00:00Z
+python -m app.derivatives funding-latest --symbols BTC-USDT-SWAP [--kind settled|estimate] [--days 7] [--rows 5]
+python -m app.derivatives funding-status --symbols BTC-USDT-SWAP                    # config + freshness
+curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP?kind=settled&days=7'   # read-only API
+```
+
+| Path | OKX endpoint | Requests | Stored as |
+|---|---|---|---|
+| current | `GET /api/v5/public/instruments?instType=SWAP`, `GET /api/v5/market/tickers?instType=SWAP` (only without `--symbols`), `GET /api/v5/public/funding-rate?instId=ANY` | 2-3 per run, any number of instruments | `kind=estimate`: the exchange's PREDICTED rate for the next settlement (`fundingRate`), `funding_time` = that settlement, event/available = exchange `ts` |
+| history | `GET /api/v5/public/funding-rate-history?instId=..&after=..&limit=400` (newest first, `after` exclusive; OKX keeps ~3 months) | >= 1 per instrument (400 settlements per page) | `kind=settled`: `rate` = `fundingRate`, `realized_rate` = `realizedRate` (actually applied); event = `funding_time`, available = `funding_time` + finality grace |
+
+* Instruments: active USDT-margined crypto perpetuals from the live instrument list (inverse,
+  equity/commodity swaps and X-Perps in the `ANY` response are ignored). Without `--symbols`, the
+  most liquid up to `AFA_DERIVATIVES_MAX_SYMBOLS` (24h tickers; alphabetical if tickers fail).
+* Intervals come from the exchange's timestamps and are never assumed: estimate =
+  `fundingTime - prevFundingTime`; settled = this settlement - the previous one (the history fetch
+  always includes one settlement older than the range); unknown -> `NULL`. OKX uses 8 h, 4 h, 2 h
+  and 1 h (verified live 2026-11-28: BLUR-USDT-SWAP went 4 h -> 2 h -> 1 h).
+* Settled rates come only from the history endpoint. A settlement younger than
+  `funding_time + AFA_DERIVATIVES_INTERVAL_FINALITY_GRACE_SECONDS` is skipped and stored by a later
+  run. `settFundingRate` / `nextFundingRate` of the current view are not stored.
+* An estimate is stored at most once per `AFA_DERIVATIVES_SNAPSHOT_MIN_INTERVAL_SECONDS` per instrument.
+* Limits per run: request budget (`REQUEST_BUDGET_PER_CYCLE` for current, `BACKFILL_MAX_REQUESTS`
+  shared by all instruments of a backfill), `HISTORY_MAX_DAYS`, a circuit breaker
+  (`MAX_CONSECUTIVE_FAILURES`; a regional block / IP ban stops at once) and `JOB_TIMEOUT_SECONDS`
+  (cooperative cancellation of the shared HTTP layer). Requests are sequential, through the shared
+  adapter (rate limiter, retries with backoff, request timeout).
+* Validation: one malformed row of the `ANY` response is reported and skipped, the others are
+  kept; a missing value is never stored as 0; a rate that does not fit NUMERIC(38, 18) exactly is
+  rejected on its own. Each instrument's rows are saved atomically (idempotent; settled rows are
+  immutable - a different value is reported as a conflict).
+* Statistics (`funding_analytics.py`, shown by `funding-latest` and the API): latest value, change
+  from the previous point (`comparable=false` when intervals differ), raw min / max / mean only when
+  all intervals are equal and known, otherwise 8-hour-equivalent (`rate x 8 h / interval`, simple
+  scaling) min / max / mean / sample standard deviation and statistical extremes (|z| >= 3, at least
+  10 points). Settled statistics use `realized_rate`. Descriptive only - no signal, no forecast.
+* Freshness: estimates are STALE after `AFA_DERIVATIVES_FRESHNESS_FUNDING_SECONDS`; settled series
+  after their own interval plus that threshold.
 
 ## Modules (`app/derivatives/`)
 
@@ -14,6 +61,9 @@ settings. It contains **no collectors**: nothing calls an exchange and nothing i
 |---|---|
 | `units.py` | `Quantity` with an explicit `Unit` (+ currency); explicit conversions; no implicit mixing |
 | `models.py` | `Timing` (time model) and validated records: funding, open interest, long/short, liquidation, coverage |
+| `funding.py` | Stage 7.1 funding collector (current + history) and `funding_view` (read side) |
+| `funding_analytics.py` | Descriptive funding statistics (pure functions) |
+| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`; CLI |
 | `schemas.py` | Dataset registry: table, natural key, allowed filters, unit of every numeric column |
 | `repository.py` | Idempotent batch upserts and point-in-time reads (`as_of` is mandatory); no network |
 | `freshness.py` | `OK / STALE / PARTIAL / NO_DATA / UNSUPPORTED`, coverage of a time window, per-metric thresholds |

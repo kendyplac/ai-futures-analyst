@@ -28,3 +28,15 @@ the start of recording. Trimmed to: subscribe acks, a real `pong`, a real error 
 around a real 1-minute bar rollover (including the real `confirm = "1"` messages).
 Frames are unmodified. Messages the tests build or mutate on top of these are synthetic, and
 the `notice` (code 64008) frame is built from the documented format, not recorded.
+
+## OKX funding (REAL recorded responses, Stage 7.1)
+
+* `okx_real_funding_rate_any_subset.json` — REAL response of
+  `GET /api/v5/public/funding-rate?instId=ANY` recorded on 2026-11-28 (HTTP 200, 819 rows),
+  trimmed to 6 unmodified rows chosen to cover the real variety: BTC-USDT-SWAP and ETH-USDT-SWAP
+  (8 h interval), CHIP-USDT-SWAP (4 h), H100-USDT-SWAP (1 h; its real rate -0.0072656820562155
+  exceeds the usual +-0.00375 band), BTC-USD-SWAP (inverse) and an X-Perps FUTURES row.
+* `okx_real_funding_rate_history.json` — REAL response of
+  `GET /api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&limit=100` recorded on
+  2026-11-28, trimmed to the newest 12 unmodified rows (8-hour settlements).
+Pages, gaps, errors and other instruments built on top of these in tests are synthetic.

@@ -191,3 +191,8 @@ contract-spec fields (ctVal, ctValCcy, ctMult, settle currency, linear/inverse) 
 adapter. Dependencies: derivatives -> market_data (models), database, config. No collector, no
 scheduler and no scanner integration exist yet. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+Stage 7.1 adds `funding.py` (collector + read side), `funding_analytics.py`, a read-only
+`/derivatives/funding/...` route and a CLI. The OKX adapter gained `fetch_funding_rates_all`
+(`instId=ANY`, per-row validation) and `fetch_funding_rate_history` (one page); paging, budgets,
+the circuit breaker and the job timeout live in the collector. No new tables.
+

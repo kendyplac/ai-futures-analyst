@@ -1,0 +1,114 @@
+{
+ "code": "0",
+ "data": [
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000361273158726",
+   "fundingTime": "1795852800000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000361273158726"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000537361983208",
+   "fundingTime": "1795824000000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000537361983208"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "-0.0000005673470007",
+   "fundingTime": "1795795200000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "-0.0000005673470007"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000485542290159",
+   "fundingTime": "1795766400000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000485542290159"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000050310803122",
+   "fundingTime": "1795737600000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000050310803122"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000448840561709",
+   "fundingTime": "1795708800000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000448840561709"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.000066713545153",
+   "fundingTime": "1795680000000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.000066713545153"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0001",
+   "fundingTime": "1795651200000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0001"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000384025138293",
+   "fundingTime": "1795622400000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000384025138293"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000629761552989",
+   "fundingTime": "1795593600000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000629761552989"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000555010476859",
+   "fundingTime": "1795564800000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000555010476859"
+  },
+  {
+   "formulaType": "withRate",
+   "fundingRate": "0.0000250961202131",
+   "fundingTime": "1795536000000",
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "method": "current_period",
+   "realizedRate": "0.0000250961202131"
+  }
+ ],
+ "msg": ""
+}

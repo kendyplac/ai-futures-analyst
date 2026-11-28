@@ -358,3 +358,19 @@ settings and limitations: [docs/SCANNER.md](docs/SCANNER.md).
 > **Security:** the API has no authentication yet. Run it only on localhost (docker-compose binds
 > `127.0.0.1:8000`) or behind a reverse proxy that authenticates callers - never expose it
 > directly to the internet. `POST /scanner/run` can only lower the configured scan limits.
+
+## Derivatives: funding rates (Stage 7.1)
+
+```bash
+export AFA_DERIVATIVES_ENABLED=true                       # collection is off by default
+python -m app.derivatives funding-current --symbols BTC-USDT-SWAP,ETH-USDT-SWAP
+python -m app.derivatives funding-history --symbols BTC-USDT-SWAP --days 7
+python -m app.derivatives funding-latest --symbols BTC-USDT-SWAP
+curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP?kind=settled'
+```
+
+Public OKX data, no keys, manual one-shot runs. Predicted (current) and settled funding rates are
+stored separately with their real funding interval (8 h, 4 h, 1 h, ... - never assumed) and
+lookahead-safe timestamps. Statistics are descriptive, not signals. Details:
+[docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+

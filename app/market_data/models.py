@@ -88,6 +88,52 @@ class FundingRate:
 
 
 @dataclass(frozen=True, slots=True)
+class FundingRateSnapshot:
+    """One instrument's entry of the exchange's current funding view (Stage 7.1).
+
+    ``rate`` is the exchange's PREDICTED rate for the settlement at ``funding_time`` (it changes
+    until then); ``settled_rate`` belongs to a settlement already made or in progress
+    (``settle_state``). Fractions per funding interval, never percent. Missing fields stay None.
+    """
+
+    exchange: str
+    symbol: str
+    inst_type: str
+    rate: Decimal
+    funding_time: datetime
+    next_funding_time: datetime | None
+    prev_funding_time: datetime | None
+    settled_rate: Decimal | None
+    settle_state: str | None
+    method: str | None
+    formula_type: str | None
+    ts: datetime  # exchange data return time
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class FundingRateSnapshotBatch:
+    """All entries of one funding request; rows that failed validation are listed, not dropped silently."""
+
+    items: list[FundingRateSnapshot]
+    rejected: dict[str, str]  # instId (or "<row n>") -> reason
+
+
+@dataclass(frozen=True, slots=True)
+class FundingRateSettlement:
+    """One settled funding period from the exchange's history (Stage 7.1)."""
+
+    exchange: str
+    symbol: str
+    funding_time: datetime  # settlement time
+    rate: Decimal  # the exchange's funding rate for this settlement (fraction)
+    realized_rate: Decimal | None  # the rate actually applied (fraction); None if not published
+    method: str | None
+    formula_type: str | None
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class OpenInterest:
     exchange: str
     symbol: str
