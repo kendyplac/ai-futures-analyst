@@ -90,6 +90,18 @@ def _opt_dec(value: Any, field: str) -> Decimal | None:
     return None if value in ("", None) else _dec(value, field)
 
 
+def _opt_positive_dec(value: Any, field: str) -> Decimal | None:
+    """Optional contract-spec number: missing -> None; present but not > 0 -> malformed."""
+    number = _opt_dec(value, field)
+    if number is not None and number <= 0:
+        raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"non-positive {field}")
+    return number
+
+
+def _opt_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _ts(value: Any, field: str) -> datetime:
     try:
         return from_millis(int(value))
@@ -215,6 +227,11 @@ class OkxSwapAdapter(HttpExchangeAdapter):
                     status="TRADING" if live else f"{raw.get('state')}/{raw.get('ruleType')}",
                     onboard_date=_ts(list_time, "listTime") if list_time else None,
                     asset_class=_ASSET_CLASSES.get(str(raw.get("instCategory")), "other"),
+                    contract_value=_opt_positive_dec(raw.get("ctVal"), "ctVal"),
+                    contract_value_ccy=_opt_text(raw.get("ctValCcy")),
+                    contract_multiplier=_opt_positive_dec(raw.get("ctMult"), "ctMult"),
+                    settle_ccy=_opt_text(raw.get("settleCcy")),
+                    contract_kind=_opt_text(raw.get("ctType")),
                 )
             )
         return contracts

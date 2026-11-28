@@ -177,3 +177,17 @@ before each attempt, after each response and during back-off; a no-op for code t
 token), scan guards released only after the executor has shut down, a periodic advisory-lock
 check, and a per-scan fill circuit breaker. Results are split into the main ranking (converged
 indicators on every timeframe) and a separate PRELIMINARY ranking.
+
+## Derivatives foundation (Stage 7.0)
+
+`app/derivatives/` (the module reserved for it since Stage 1) holds the shared base for funding,
+open interest, long/short ratios and liquidations: `units.py` (explicit units, no implicit mixing),
+`models.py` (time model `Timing` - event_time / period / available_at / received_at / is_final - and
+validated records), `schemas.py` (dataset registry), `repository.py` (idempotent upserts,
+point-in-time reads with a mandatory `as_of`, no network) and `freshness.py` (OK / STALE / PARTIAL /
+NO_DATA / UNSUPPORTED, coverage). Tables are in `app/database/models.py`, created by migration 0005;
+`ExactDecimal` keeps decimals exact on PostgreSQL and SQLite. `ContractInfo` gained optional
+contract-spec fields (ctVal, ctValCcy, ctMult, settle currency, linear/inverse) parsed by the OKX
+adapter. Dependencies: derivatives -> market_data (models), database, config. No collector, no
+scheduler and no scanner integration exist yet. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+

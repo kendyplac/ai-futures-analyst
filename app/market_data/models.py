@@ -44,6 +44,14 @@ class ContractInfo:
     quantity_precision: int | None = None
     # "crypto" unless the exchange says otherwise (tokenized stocks, commodities, ...).
     asset_class: str = "crypto"
+    # Contract specification (Stage 7). None = the exchange did not provide it; never assumed.
+    # Size of ONE contract = contract_value x contract_multiplier, in contract_value_ccy
+    # (the base coin for linear contracts, e.g. 0.01 BTC; USD for inverse ones, e.g. 100 USD).
+    contract_value: Decimal | None = None  # OKX ctVal
+    contract_value_ccy: str | None = None  # OKX ctValCcy
+    contract_multiplier: Decimal | None = None  # OKX ctMult
+    settle_ccy: str | None = None  # OKX settleCcy (margin / settlement currency)
+    contract_kind: str | None = None  # "linear" | "inverse" (OKX ctType)
 
 
 @dataclass(frozen=True, slots=True)

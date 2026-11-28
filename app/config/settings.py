@@ -125,6 +125,27 @@ class Settings(BaseSettings):
     scanner_keep_runs: int = 50  # stored scan runs; older RUN records (not market data) are pruned
     scanner_weights: dict[str, float] = dict(DEFAULT_SCANNER_WEIGHTS)  # partial overrides merge with defaults
 
+    # --- Derivatives (Stage 7): public, read-only market data. 7.0 = foundation only, no collectors. ---
+    derivatives_enabled: bool = False  # nothing collects anything until a later stage turns this on
+    derivatives_exchange: Literal["okx"] = "okx"  # the only exchange with the needed public endpoints
+    derivatives_max_symbols: int = 50  # instruments tracked at most (most liquid first)
+    derivatives_long_short_symbols: Annotated[list[str], NoDecode] = []  # empty = most liquid, up to the max below
+    derivatives_long_short_max_symbols: int = 50  # long/short costs ~3 requests per instrument and hour
+    derivatives_history_max_days: int = 90  # backfill depth limit (OKX keeps ~3 months of funding history)
+    derivatives_backfill_max_requests: int = 300  # REST budget of one backfill run
+    derivatives_request_budget_per_cycle: int = 120  # REST budget of one collection cycle
+    derivatives_batch_size: int = 500  # rows per database statement
+    derivatives_cooldown_seconds: int = 60  # minimum time between manual collection runs
+    derivatives_job_timeout_seconds: float = 600.0  # one collection / backfill run
+    derivatives_max_consecutive_failures: int = 3  # circuit breaker for REST errors within a run
+    derivatives_freshness_funding_seconds: int = 1800  # max age of the newest funding value
+    derivatives_freshness_open_interest_seconds: int = 900
+    derivatives_freshness_long_short_seconds: int = 7200  # hourly buckets are final ~1 h after their start
+    derivatives_freshness_liquidations_seconds: int = 300  # max silence of the liquidation stream
+    derivatives_liquidations_min_coverage: float = 0.9  # below this share of a window: PARTIAL
+    derivatives_snapshot_min_interval_seconds: int = 300  # store at most one snapshot per series and interval
+    derivatives_retention_days: int = 0  # 0 = keep all history (no deletion exists in Stage 7.0)
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -135,7 +156,8 @@ class Settings(BaseSettings):
     @field_validator(
         "market_symbols", "okx_symbols", "market_timeframes",
         "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
-        "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols", mode="before",
+        "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols",
+        "derivatives_long_short_symbols", mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -244,7 +266,7 @@ class Settings(BaseSettings):
             raise ValueError(f"unsupported scanner timeframes {bad}; allowed: {SUPPORTED_TIMEFRAMES}")
         return list(dict.fromkeys(value))
 
-    @field_validator("scanner_include_symbols", "scanner_exclude_symbols")
+    @field_validator("scanner_include_symbols", "scanner_exclude_symbols", "derivatives_long_short_symbols")
     @classmethod
     def _upper_symbols(cls, value: list[str]) -> list[str]:
         if len(value) > SCANNER_MAX_SYMBOL_LIST:
@@ -322,10 +344,45 @@ class Settings(BaseSettings):
             bad = [s for s in (*self.scanner_include_symbols, *self.scanner_exclude_symbols) if not pattern.match(s)]
             if bad:
                 checks.append((False, f"symbols do not match the {self.scanner_exchange} perpetual format: {bad[:5]}"))
+        checks.extend(self._derivatives_checks(SYMBOL_PATTERNS.get(self.derivatives_exchange)))
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
         return self
+
+    def _derivatives_checks(self, pattern) -> list[tuple[bool, str]]:
+        finite = all(math.isfinite(x) for x in (self.derivatives_job_timeout_seconds,
+                                                self.derivatives_liquidations_min_coverage))
+        bad = [s for s in self.derivatives_long_short_symbols if pattern is not None and not pattern.match(s)]
+        return [
+            (1 <= self.derivatives_max_symbols <= 500, "derivatives_max_symbols must be 1..500"),
+            (1 <= self.derivatives_long_short_max_symbols <= 300, "derivatives_long_short_max_symbols must be 1..300"),
+            (self.derivatives_long_short_max_symbols <= self.derivatives_max_symbols,
+             "derivatives_long_short_max_symbols cannot exceed derivatives_max_symbols"),
+            (len(self.derivatives_long_short_symbols) <= self.derivatives_long_short_max_symbols,
+             "derivatives_long_short_symbols has more entries than derivatives_long_short_max_symbols"),
+            (not bad, f"derivatives_long_short_symbols do not match the {self.derivatives_exchange} format: {bad[:5]}"),
+            (1 <= self.derivatives_history_max_days <= 1500, "derivatives_history_max_days must be 1..1500"),
+            (0 <= self.derivatives_backfill_max_requests <= 20000, "derivatives_backfill_max_requests must be 0..20000"),
+            (1 <= self.derivatives_request_budget_per_cycle <= 5000, "derivatives_request_budget_per_cycle must be 1..5000"),
+            (1 <= self.derivatives_batch_size <= 5000, "derivatives_batch_size must be 1..5000"),
+            (0 <= self.derivatives_cooldown_seconds <= 86400, "derivatives_cooldown_seconds must be 0..86400"),
+            (finite, "derivatives numeric settings must be finite"),
+            (finite and 1 <= self.derivatives_job_timeout_seconds <= 7200, "derivatives_job_timeout_seconds must be 1..7200"),
+            (1 <= self.derivatives_max_consecutive_failures <= 100, "derivatives_max_consecutive_failures must be 1..100"),
+            (60 <= self.derivatives_freshness_funding_seconds <= 86400, "derivatives_freshness_funding_seconds must be 60..86400"),
+            (60 <= self.derivatives_freshness_open_interest_seconds <= 86400,
+             "derivatives_freshness_open_interest_seconds must be 60..86400"),
+            (300 <= self.derivatives_freshness_long_short_seconds <= 172800,
+             "derivatives_freshness_long_short_seconds must be 300..172800"),
+            (30 <= self.derivatives_freshness_liquidations_seconds <= 86400,
+             "derivatives_freshness_liquidations_seconds must be 30..86400"),
+            (finite and 0.0 <= self.derivatives_liquidations_min_coverage <= 1.0,
+             "derivatives_liquidations_min_coverage must be 0..1"),
+            (60 <= self.derivatives_snapshot_min_interval_seconds <= 86400,
+             "derivatives_snapshot_min_interval_seconds must be 60..86400"),
+            (0 <= self.derivatives_retention_days <= 3650, "derivatives_retention_days must be 0..3650"),
+        ]
 
     @field_validator("okx_rate_limit_requests_per_2s")
     @classmethod
