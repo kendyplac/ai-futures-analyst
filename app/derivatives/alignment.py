@@ -234,6 +234,35 @@ def _candle_values(candle: Any) -> tuple:
                  for f in _CANDLE_VALUE_FIELDS)
 
 
+def select_buckets(buckets: Sequence[Any], bar: timedelta, as_of: datetime,
+                   report: AlignmentReport) -> dict[datetime, list[Any]]:
+    """The buckets usable at ``as_of`` (interval, exactly ``bar`` long, final, available, ended), grouped by
+    ``period_end``; every rejected bucket is counted in ``report`` (buckets_not_interval / _wrong_length /
+    _not_final / _not_available; duplicates are the caller's business: a group may hold several rows).
+    Shared by ``align`` and the open-interest analytics so both apply the same point-in-time rules.
+    ``as_of`` must be timezone-aware (naive: TimingError) and is normalised to UTC; ``bar`` is any positive
+    timedelta, so it is independent of candle timeframes. A row without a required attribute: ValueError."""
+    if not isinstance(bar, timedelta) or bar <= timedelta(0):
+        raise ValueError("bar must be a positive timedelta")
+    as_of = as_utc(as_of, "as_of")
+    usable: dict[datetime, list[Any]] = defaultdict(list)
+    for b in buckets:
+        _require(b, ("period_start", "period_end", "available_at", "is_final"), "bucket")
+        if b.period_start is None or b.period_end is None:
+            report.buckets_not_interval += 1
+            continue
+        start, end = as_utc(b.period_start, "period_start"), as_utc(b.period_end, "period_end")
+        if end - start != bar:
+            report.buckets_wrong_length += 1
+        elif not b.is_final:
+            report.buckets_not_final += 1
+        elif as_utc(b.available_at, "available_at") > as_of or end > as_of:
+            report.buckets_not_available += 1
+        else:
+            usable[end].append(b)
+    return dict(usable)
+
+
 def align(buckets: Sequence[Any], candles: Sequence[Any], mapping: TimeframeMapping, *,
           as_of: datetime) -> AlignmentReport:
     """Pair final derivative buckets with the candle that ENDS when the bucket ends, as known at ``as_of``.
@@ -274,22 +303,7 @@ def align(buckets: Sequence[Any], candles: Sequence[Any], mapping: TimeframeMapp
             report.candles_conflicting += len(group)
     report.ambiguous_candle_ends = sorted(ambiguous_candles)
 
-    # buckets: usable ones grouped by their end instant
-    usable_buckets: dict[datetime, list[Any]] = defaultdict(list)
-    for b in buckets:
-        _require(b, ("period_start", "period_end", "available_at", "is_final"), "bucket")
-        if b.period_start is None or b.period_end is None:
-            report.buckets_not_interval += 1
-            continue
-        start, end = as_utc(b.period_start, "period_start"), as_utc(b.period_end, "period_end")
-        if end - start != tf.delta:
-            report.buckets_wrong_length += 1
-        elif not b.is_final:
-            report.buckets_not_final += 1
-        elif as_utc(b.available_at, "available_at") > as_of or end > as_of:
-            report.buckets_not_available += 1
-        else:
-            usable_buckets[end].append(b)
+    usable_buckets = select_buckets(buckets, tf.delta, as_of, report)
 
     for end in sorted(usable_buckets):
         group = usable_buckets[end]

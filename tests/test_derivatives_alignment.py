@@ -17,6 +17,7 @@ from app.derivatives.alignment import (
     align,
     candle_end,
     map_timeframe,
+    select_buckets,
     state_from_freshness,
 )
 from app.derivatives.freshness import FreshnessStatus, assess
@@ -459,3 +460,64 @@ def test_report_is_serialisable_shape():
     d = AlignmentReport().as_dict()
     assert d["pairs"] == 0 and d["unmatched_buckets"] == [] and d["ambiguous_bucket_ends"] == []
     assert {"buckets_wrong_length", "buckets_duplicate", "candles_conflicting", "buckets_not_interval"} <= set(d)
+
+
+# ------------------------------------------------------------------ select_buckets (shared with the OI analytics)
+
+
+def test_select_buckets_mixed_input_selection_and_counters():
+    as_of = T0 + 10 * H
+    good_a, good_a_again, good_b = bucket(T0 + 3 * H), bucket(T0 + 3 * H), bucket(T0 + 4 * H)
+    bad = [Bucket(None, None, T0, True),  # not an interval
+           bucket(T0, 4 * H),  # 4 h long: wrong length
+           bucket(T0 + 5 * H, final=False),  # provisional
+           bucket(T0 + 5 * H, avail=as_of + MS),  # available after as_of
+           bucket(T0 + 10 * H),  # ends after as_of
+           Bucket(T0 + 10 * H, T0 + 11 * H, T0 + 9 * H, True)]  # corrupt: available_at < period_end > as_of
+    report = AlignmentReport()
+    kept = select_buckets([*bad, good_a, good_b, good_a_again], H, as_of, report)
+    assert type(kept) is dict
+    assert kept == {T0 + 4 * H: [good_a, good_a_again], T0 + 5 * H: [good_b]}  # duplicates stay grouped
+    assert (report.buckets_not_interval, report.buckets_wrong_length, report.buckets_not_final,
+            report.buckets_not_available) == (1, 1, 1, 3)
+    assert report.buckets_duplicate == 0 and report.pairs == [] and report.ambiguous_bucket_ends == []
+    reordered = select_buckets([good_a_again, good_b, *reversed(bad), good_a], H, as_of, AlignmentReport())
+    assert set(reordered) == set(kept) and {id(x) for x in reordered[T0 + 4 * H]} == {id(good_a), id(good_a_again)}
+
+
+def test_select_buckets_boundary_and_corrupt_bucket():
+    as_of = T0 + 5 * H
+    on_boundary = bucket(T0 + 4 * H)  # ends exactly at as_of, available then
+    one_ms_late = bucket(T0 + 4 * H, avail=as_of + MS)  # same slot, published 1 ms after as_of
+    corrupt = Bucket(T0 + 5 * H, T0 + 6 * H, T0 + 4 * H, True)  # available_at < period_end, period_end > as_of
+    report = AlignmentReport()
+    assert select_buckets([on_boundary, one_ms_late, corrupt], H, as_of, report) == {as_of: [on_boundary]}
+    assert report.buckets_not_available == 2
+
+
+def test_select_buckets_requires_aware_as_of_and_normalises_to_utc():
+    rows = [bucket(T0), bucket(T0 + H)]  # end at T0+1h and T0+2h
+    as_of = T0 + 2 * H
+    expected = select_buckets(rows, H, as_of, AlignmentReport())
+    assert set(expected) == {T0 + H, T0 + 2 * H}
+    assert select_buckets(rows, H, as_of.astimezone(timezone(timedelta(hours=-5))), AlignmentReport()) == expected
+    with pytest.raises(TimingError):
+        select_buckets(rows, H, datetime(2026, 11, 28, 12), AlignmentReport())  # noqa: DTZ001 - naive on purpose
+    naive_row = Bucket(T0, T0 + H, datetime(2026, 11, 28, 11), True)  # noqa: DTZ001
+    with pytest.raises(TimingError):
+        select_buckets([naive_row], H, as_of, AlignmentReport())
+
+
+def test_select_buckets_fails_closed_and_takes_any_positive_timedelta():
+    class Bare:
+        pass
+
+    with pytest.raises(ValueError, match="bucket row Bare lacks required attribute"):
+        select_buckets([Bare()], H, T0, AlignmentReport())
+    for bad in (timedelta(0), -H, 3600, Timeframe.H1):
+        with pytest.raises(ValueError, match="positive timedelta"):
+            select_buckets([], bad, T0, AlignmentReport())
+    day = bucket(datetime(2026, 11, 3, 16, tzinfo=UTC), 24 * H)  # an OKX 1D (UTC+8) bucket, not a candle size
+    assert select_buckets([day], 24 * H, datetime(2026, 11, 4, 17, tzinfo=UTC), AlignmentReport()) == {day.period_end: [day]}
+    assert select_buckets([day], H, datetime(2026, 11, 4, 17, tzinfo=UTC), r := AlignmentReport()) == {}
+    assert r.buckets_wrong_length == 1
