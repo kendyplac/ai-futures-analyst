@@ -38,20 +38,25 @@ def test_changes_min_max_mean_and_previous_are_exact():
     assert a["mean"] == Decimal("2.675") and a["dynamics"] == {"regular_steps": 3, "up": 2, "down": 1, "flat": 0}
 
 
-def test_shares_are_calculated_labelled_and_only_for_positive_ratios():
+def test_shares_are_calculated_labelled_and_defined_for_every_finite_non_negative_ratio():
     assert shares(Decimal(3)) == {"long_share": Decimal("0.75"), "short_share": Decimal("0.25")}
     assert shares(Decimal(1)) == {"long_share": Decimal("0.5"), "short_share": Decimal("0.5")}
     s = shares(Decimal("0.8938285482846256"))
     assert abs(s["long_share"] + s["short_share"] - 1) < Decimal("1e-45")  # 50 significant digits each
-    for bad in (Decimal(0), Decimal(-1), Decimal("NaN"), Decimal("Infinity"), None):
+    zero = shares(Decimal(0))  # ratio 0 = no net-long accounts: exactly 0 and 1, not undefined
+    assert zero == {"long_share": Decimal(0), "short_share": Decimal(1)}
+    assert zero["long_share"].is_zero() and zero["short_share"] == 1 and not zero["long_share"].is_signed()
+    for bad in (Decimal(-1), Decimal("-0.0001"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), None, 0, 0.5):
         assert shares(bad) is None
     a = analyze(pts(["2", "3"]), period_seconds=3600, dataset="top_positions")
     calc = a["latest_calculated_shares"]
     assert calc["long_share"] == Decimal("0.75") and calc["share_of"] == "position size (top 5% traders)"
     assert calc["label"].startswith("calculated") and a["latest"]["ratio"] == Decimal(3)  # the ratio is kept
     assert analyze(pts(["2", "3"]), period_seconds=3600, dataset="accounts")["latest_calculated_shares"]["share_of"] == "accounts"
-    zero = analyze(pts(["2", "0"]), period_seconds=3600, dataset="accounts")
-    assert zero["latest_calculated_shares"] is None and "ratio > 0" in zero["latest_calculated_shares_reason"]
+    to_zero = analyze(pts(["2", "0"]), period_seconds=3600, dataset="accounts")
+    calc0 = to_zero["latest_calculated_shares"]
+    assert (calc0["long_share"], calc0["short_share"]) == (Decimal(0), Decimal(1)) and calc0["share_of"] == "accounts"
+    assert "latest_calculated_shares_reason" not in to_zero
 
 
 def test_zero_base_gives_no_percent_and_missing_bars_are_not_bridged():

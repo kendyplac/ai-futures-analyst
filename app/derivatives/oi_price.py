@@ -54,7 +54,6 @@ measured changes. It does not say who opened or closed positions, who is long or
 next; open interest in USD also moves with price alone. Not a signal, not a recommendation.
 """
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -63,51 +62,44 @@ from enum import StrEnum
 from typing import Any
 
 from app.derivatives.alignment import (
-    HORIZONS,
-    AlignmentReport,
     _require,
     align,
     map_timeframe,
-    select_buckets,
 )
-from app.derivatives.freshness import FreshnessStatus, assess
-from app.derivatives.models import as_utc
+from app.derivatives.horizon_change import (  # shared B.1 machinery (moved unchanged, Stage 7.5-B.2)
+    BarSeries,
+    ChangeStatus,
+    Direction,
+    ValueChange,
+    check_max_age,
+    direction,  # noqa: F401 - public B.1 name, re-exported
+)
+from app.derivatives.horizon_change import (
+    Fail as _Fail,
+)
+from app.derivatives.horizon_change import (
+    check_horizons as _horizons,
+)
+from app.derivatives.horizon_change import (
+    rejected as _rejected,
+)
+from app.derivatives.horizon_change import (
+    value_change as _value_change,
+)
 from app.derivatives.units import (
     Quantity,
     UnitError,
     coin,
     contracts,
-    exact,
     parse_decimal,
-    rounded,
     usd_notional,
 )
 from app.market_data.okx import OkxSwapAdapter
 
 OI_UNITS = ("contracts", "coin", "usd")
 _UNIT_ATTRS = {"contracts": ("oi_contracts",), "coin": ("oi_coin", "oi_coin_ccy"), "usd": ("oi_usd", "oi_usd_ccy")}
-_REJECTED_COUNTERS = ("buckets_not_interval", "buckets_wrong_length", "buckets_not_final", "buckets_not_available",
-                      "buckets_duplicate", "buckets_ambiguous_candle", "candles_not_final", "candles_after_as_of",
-                      "candles_inconsistent", "candles_conflicting")
 MEANING = ("Describes the measured change of open interest and of price over the same horizon. It is not a "
            "signal and does not identify who opened or closed positions or what comes next.")
-
-
-class ChangeStatus(StrEnum):
-    OK = "OK"
-    NO_DATA = "NO_DATA"
-    STALE = "STALE"
-    INSUFFICIENT_HISTORY = "INSUFFICIENT_HISTORY"
-    MISSING_VALUE = "MISSING_VALUE"
-    UNALIGNED = "UNALIGNED"
-    UNSUPPORTED = "UNSUPPORTED"
-    INVALID = "INVALID"
-
-
-class Direction(StrEnum):
-    UP = "UP"
-    DOWN = "DOWN"
-    FLAT = "FLAT"
 
 
 class Combination(StrEnum):
@@ -121,28 +113,6 @@ _COMBINATIONS = {(Direction.UP, Direction.UP): Combination.PRICE_UP_OI_UP,
                  (Direction.UP, Direction.DOWN): Combination.PRICE_UP_OI_DOWN,
                  (Direction.DOWN, Direction.UP): Combination.PRICE_DOWN_OI_UP,
                  (Direction.DOWN, Direction.DOWN): Combination.PRICE_DOWN_OI_DOWN}
-
-
-def direction(absolute: Decimal) -> Direction:
-    return Direction.UP if absolute > 0 else Direction.DOWN if absolute < 0 else Direction.FLAT
-
-
-@dataclass(frozen=True, slots=True)
-class ValueChange:
-    """A change between two instants of one series: exact absolute, rounded percent (None for a 0 start)."""
-
-    from_time: datetime
-    to_time: datetime
-    from_value: Decimal
-    to_value: Decimal
-    absolute: Decimal
-    percent: Decimal | None
-    direction: Direction
-
-    def as_dict(self) -> dict[str, Any]:
-        return {"from_time": self.from_time, "to_time": self.to_time, "from_value": self.from_value,
-                "to_value": self.to_value, "absolute": self.absolute, "percent": self.percent,
-                "direction": self.direction.value}
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,32 +149,13 @@ class PriceOIResult:
                 "rejected": dict(self.rejected), "meaning": MEANING}
 
 
-class _Fail(Exception):
-    def __init__(self, status: ChangeStatus, reason: str) -> None:
-        super().__init__(reason)
-        self.status, self.reason = status, reason
-
-
 # ------------------------------------------------------------------ helpers
-
-
-def _horizons(horizons: Mapping[str, int] | None) -> dict[str, int]:
-    chosen = dict(HORIZONS if horizons is None else horizons)
-    if not chosen or any(isinstance(s, bool) or not isinstance(s, int) or s <= 0 for s in chosen.values()):
-        raise ValueError("horizons must map names to positive whole seconds")
-    return chosen
 
 
 def _check_args(unit: str, max_age_seconds: float) -> None:
     if unit not in OI_UNITS:
         raise ValueError(f"unit must be one of {OI_UNITS}")
-    if (isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float))
-            or not math.isfinite(max_age_seconds) or max_age_seconds < 0):
-        raise ValueError(f"max_age_seconds must be a finite number >= 0, got {max_age_seconds!r}")
-
-
-def _rejected(report: AlignmentReport) -> dict[str, int]:
-    return {name: getattr(report, name) for name in _REJECTED_COUNTERS if getattr(report, name)}
+    check_max_age(max_age_seconds)
 
 
 def _oi_quantity(row: Any, unit: str) -> Quantity | None:
@@ -236,74 +187,10 @@ def _price_of(candle: Any) -> Decimal:
     return px
 
 
-def _value_change(t0: datetime, t1: datetime, v0: Decimal, v1: Decimal, what: str) -> ValueChange:
-    """Exact absolute change, rounded percent. An extreme value (not exactly representable, or a percent
-    outside the Decimal exponent range) is INVALID, never an exception."""
-    try:
-        absolute = exact(lambda: v1 - v0, "change")
-        pct = None if v0 == 0 else rounded(lambda: absolute * 100 / abs(v0))
-    except (UnitError, ArithmeticError) as exc:
-        detail = str(exc) if isinstance(exc, UnitError) else type(exc).__name__
-        raise _Fail(ChangeStatus.INVALID, f"{what} change cannot be computed ({detail})") from None
-    return ValueChange(t0, t1, v0, v1, absolute, pct, direction(absolute))
+class _Series(BarSeries):
+    """One OI bar series (``horizon_change.BarSeries``) plus the OI value comparison."""
 
-
-class _Series:
-    """The usable buckets of one series as known at ``as_of``, keyed by ``period_end``.
-
-    ``bar`` is the bucket length; ``refusal`` (with ``bar`` None) makes every horizon fail with that status."""
-
-    def __init__(self, buckets: Sequence[Any], bar: timedelta | None, refusal: _Fail | None, as_of: datetime,
-                 max_age_seconds: float) -> None:
-        self.as_of = as_utc(as_of, "as_of")
-        self.max_age, self.bar, self.refusal = max_age_seconds, bar, refusal
-        self.by_end: dict[datetime, Any] = {}
-        self.ambiguous: set[datetime] = set()
-        report = AlignmentReport()
-        if bar is not None:
-            if max_age_seconds < bar.total_seconds():
-                raise ValueError(f"max_age_seconds ({max_age_seconds}) is below one bar ({bar.total_seconds():g}s): "
-                                 "a healthy final bucket is routinely that old; use about bar + finality grace + tolerance")
-            for end, group in select_buckets(buckets, bar, self.as_of, report).items():
-                if len(group) == 1:
-                    self.by_end[end] = group[0]
-                else:  # one row per slot is the key: a repeat cannot be told apart, so none is used
-                    self.ambiguous.add(end)
-                    report.buckets_duplicate += len(group)
-        self.rejected = _rejected(report)
-
-    def _explain(self, message: str) -> str:
-        if not self.rejected:
-            return message
-        return f"{message} [rejected input rows: {', '.join(f'{k}={v}' for k, v in self.rejected.items())}]"
-
-    def gate(self, horizon_seconds: int) -> datetime:
-        """The latest bucket end if the series can answer this horizon at all; else _Fail."""
-        if self.refusal is not None:
-            raise self.refusal
-        bar_seconds = int(self.bar.total_seconds())
-        if horizon_seconds % bar_seconds:
-            raise _Fail(ChangeStatus.UNSUPPORTED,
-                        f"a {horizon_seconds}s horizon is not a whole number of {bar_seconds}s bars")
-        if not self.by_end and not self.ambiguous:
-            raise _Fail(ChangeStatus.NO_DATA, self._explain("no usable open-interest bucket at as_of"))
-        latest = max([*self.by_end, *self.ambiguous])
-        if latest in self.ambiguous:
-            raise _Fail(ChangeStatus.INVALID, f"several buckets claim the latest period ending {latest.isoformat()}")
-        fresh = assess(as_of=self.as_of, max_age_seconds=self.max_age, latest_event_time=latest,
-                       latest_available_at=as_utc(self.by_end[latest].available_at, "available_at"))
-        if fresh.status is FreshnessStatus.STALE:
-            raise _Fail(ChangeStatus.STALE, self._explain(fresh.reason or "stale"))
-        return latest
-
-    def start_for(self, latest: datetime, horizon_seconds: int) -> datetime:
-        start = latest - timedelta(seconds=horizon_seconds)
-        if start in self.ambiguous:
-            raise _Fail(ChangeStatus.INVALID, f"several buckets claim the start period ending {start.isoformat()}")
-        if start not in self.by_end:
-            raise _Fail(ChangeStatus.INSUFFICIENT_HISTORY, self._explain(
-                f"no bucket ending exactly {start.isoformat()} (nothing is interpolated or substituted)"))
-        return start
+    label = "open-interest"
 
     def oi_change(self, latest: datetime, start: datetime, unit: str) -> tuple[Quantity, ValueChange]:
         old, new = _oi_quantity(self.by_end[start], unit), _oi_quantity(self.by_end[latest], unit)
@@ -372,7 +259,7 @@ def price_oi_analysis(buckets: Sequence[Any], candles: Sequence[Any], okx_period
         if end in candle_ambiguous:
             raise _Fail(ChangeStatus.INVALID, f"conflicting candles end at {end.isoformat()}")
         if end not in pairs:
-            raise _Fail(ChangeStatus.INSUFFICIENT_HISTORY, series._explain(f"no final candle ends at {end.isoformat()}"))
+            raise _Fail(ChangeStatus.INSUFFICIENT_HISTORY, series.explain(f"no final candle ends at {end.isoformat()}"))
         return pairs[end]
 
     out: dict[str, PriceOIResult] = {}

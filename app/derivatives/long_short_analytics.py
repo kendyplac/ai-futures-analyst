@@ -13,7 +13,7 @@ Formulas (missing bars are skipped, never treated as 0):
 * dynamics / anomalies: percent steps between consecutive bars exactly one period apart (gaps never
   bridged); anomalies are steps with |z| >= zscore (default 3) against the window's steps, with at
   least ``min_samples`` (10) steps and a non-zero spread;
-* CALCULATED shares (labelled, never stored, never replacing the ratio), only for ratio > 0:
+* CALCULATED shares (labelled, never stored, never replacing the ratio), for any finite ratio >= 0:
   long_share = ratio / (1 + ratio), short_share = 1 / (1 + ratio). For account datasets they are
   shares of ACCOUNTS; for top_positions shares of POSITION SIZE.
 Division-based values carry 50 significant digits (units.ROUNDED_DIGITS).
@@ -41,8 +41,9 @@ class LSPoint:
 
 
 def shares(value: Decimal | None) -> dict[str, Decimal] | None:
-    """long_share = r / (1 + r), short_share = 1 / (1 + r); None unless r is a positive number."""
-    if value is None or not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+    """long_share = r / (1 + r), short_share = 1 / (1 + r) for a finite r >= 0 (r = 0 gives exactly 0 and 1:
+    no long accounts / position). None for a missing, non-Decimal, negative or non-finite r (undefined)."""
+    if value is None or not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         return None
     return {"long_share": rounded(lambda: value / (1 + value)), "short_share": rounded(lambda: 1 / (1 + value))}
 
@@ -77,7 +78,7 @@ def analyze(points: list[LSPoint], *, period_seconds: int, dataset: str, zscore:
             "label": "calculated from the ratio: r / (1 + r) and 1 / (1 + r); not stored, not a replacement"},
     )
     if calc is None:
-        out["latest_calculated_shares_reason"] = "shares are only defined for a ratio > 0"
+        out["latest_calculated_shares_reason"] = "shares are not defined for a missing, negative or non-finite ratio"
     if len(values) >= 2:
         out["change_from_previous"] = change(values[-2], values[-1], period_seconds)
         out["change_over_window"] = change(values[0], values[-1], period_seconds)
