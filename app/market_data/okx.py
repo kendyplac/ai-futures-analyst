@@ -567,6 +567,38 @@ class OkxSwapAdapter(HttpExchangeAdapter):
                 source=f"okx_rubik_ls_{LS_SOURCE_TAGS[dataset]}_{period}"))
         return out
 
+    ANNOUNCEMENTS_PATH = "/api/v5/support/announcements"
+    ANNOUNCEMENTS_REQUESTS_PER_2S = 5  # documented: 5 requests per 2 s per IP (public)
+    SYSTEM_STATUS_PATH = "/api/v5/system/status"  # documented: 1 request per 5 s
+
+    def fetch_announcements(self, *, page: int = 1, ann_type: str | None = None) -> dict[str, Any]:
+        """One page of OKX announcements (20 per page, newest first; public, keyless). Stage 8 news.
+
+        Keyless results are "restricted based on your request IP" (OKX docs): a collector in another
+        region sees other announcements. Returns the raw page object ``{"details": [...], "totalPage": ...}``;
+        ``app.news.parse`` validates the rows."""
+        if not 1 <= page <= 1000:
+            raise ValueError("page must be 1..1000")
+        params: dict[str, Any] = {"page": str(page)}
+        if ann_type:
+            params["annType"] = ann_type
+        budget = getattr(self._limiter, "_budget", self.ANNOUNCEMENTS_REQUESTS_PER_2S)
+        weight = max(1, -(-budget // self.ANNOUNCEMENTS_REQUESTS_PER_2S))  # ceil: at most 5 of these per 2 s
+        data = self._get_json(self.ANNOUNCEMENTS_PATH, params, weight=weight)["data"]
+        if not data or not isinstance(data[0], dict) or not isinstance(data[0].get("details"), list):
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "announcements page without details")
+        return data[0]
+
+    def fetch_system_status(self) -> list[dict[str, Any]]:
+        """Scheduled, ongoing and pre-open OKX maintenance events (public, keyless). Stage 8 news.
+        The documented limit is 1 request per 5 s; one request takes this adapter's whole 2 s window and the
+        news collector polls a source at most once per its minimum interval."""
+        budget = getattr(self._limiter, "_budget", 1)
+        rows = self._get_json(self.SYSTEM_STATUS_PATH, None, weight=max(1, budget))["data"]
+        if not all(isinstance(r, dict) for r in rows):
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "system status row is not an object")
+        return rows
+
     def fetch_open_interest(self, symbol: str) -> OpenInterest:
         row = self._first_row(
             "/api/v5/public/open-interest", {"instType": "SWAP", "instId": symbol}

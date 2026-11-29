@@ -41,7 +41,12 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   (7.5) 1h / 4h / 24h horizon changes, price vs open interest and an overview of one instrument at
   one `as_of` - see [docs/DERIVATIVES.md](docs/DERIVATIVES.md). Not signals.
 
-No trading logic, signals, AI, news or Telegram yet. The system never places orders.
+- **Stage 8 — News intelligence** (done): official keyless sources (OKX announcements and system
+  status, Federal Reserve and CFTC press releases), history with revisions, deterministic rule-based
+  categories, symbols, scores and direction (`unknown` by default) - see [docs/NEWS.md](docs/NEWS.md).
+  No AI, not signals.
+
+No trading logic, signals, AI or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -448,3 +453,23 @@ is UTC+8 and UNALIGNED). The overview shows the five components side by side wit
 a failing component is reported with its error and does not affect the others. The `overview`
 command prints the same JSON as the route. Not a signal. Details:
 [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+
+## News intelligence (Stage 8)
+
+```bash
+alembic upgrade head                                   # migration 0006: news tables
+export AFA_NEWS_ENABLED=true                           # collection is off by default
+python -m app.news fetch                               # the six approved sources, once
+python -m app.news sources                             # sources, terms, collection state and health
+python -m app.news list --symbol BTC --hours 24        # news known now
+python -m app.news summary --symbol BTC-USDT-SWAP      # 1h / 4h / 24h summary of one instrument
+curl 'http://127.0.0.1:8000/news/items?symbol=BTC&hours=24'
+curl 'http://127.0.0.1:8000/news/instrument/okx/BTC-USDT-SWAP/summary?as_of=2026-11-29T18:00:00Z'
+```
+
+Only official sources whose access and terms were verified are collected; article pages are never fetched
+and only titles, short summaries and links are stored. Categories, symbols, scores (0-100) and direction come
+from fixed rules and show their evidence; direction is `unknown` unless an explicit event rule applies (e.g. an
+OKX delisting names the asset), and nothing is a price prediction or a signal. Results are as known at
+`as_of` (when this bot first saw an item). OKX announcements depend on the collector's IP region. Details,
+sources, licensing and limitations: [docs/NEWS.md](docs/NEWS.md).

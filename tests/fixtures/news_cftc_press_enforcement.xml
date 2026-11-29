@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:foaf="http://xmlns.com/foaf/0.1/" xmlns:og="http://ogp.me/ns#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:schema="http://schema.org/" xmlns:sioc="http://rdfs.org/sioc/ns#" xmlns:sioct="http://rdfs.org/sioc/types#" xmlns:skos="http://www.w3.org/2004/02/skos/core#" xmlns:xsd="http://www.w3.org/2001/XMLSchema#" version="2.0" xml:base="https://www.cftc.gov/">
+  <channel>
+    <title>Press Releases</title>
+    <link>https://www.cftc.gov/</link>
+    <description/>
+    <language>en</language>
+    
+    <item>
+  <title>CFTC Grants over $11M in Whistleblower Awards</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9329-26</link>
+  <description/>
+  <pubDate>Mon, 23 Nov 2026 19:14:42 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9329-26</guid>
+    </item>
+<item>
+  <title>CFTC Charges 11 Companies and Two Indiana Executives in $550 Million Fraud Scheme</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9328-26</link>
+  <description/>
+  <pubDate>Fri, 20 Nov 2026 16:00:00 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9328-26</guid>
+    </item>
+<item>
+  <title>CFTC Sanctions Eight Individuals for Acting as Unregistered Associated Persons of Foreign Introducing Brokers</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9324-26</link>
+  <description/>
+  <pubDate>Mon, 09 Nov 2026 20:16:49 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9324-26</guid>
+    </item>
+<item>
+  <title>CFTC Secures Court Order Directing Texas Man and His Company to Pay Over $13 Million in Commodities Fraud</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9320-26</link>
+  <description/>
+  <pubDate>Tue, 03 Nov 2026 16:26:00 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9320-26</guid>
+    </item>
+<item>
+  <title>CFTC Secures Court Order Directing Louisiana Man and His Companies to Pay Over $9 Million in Forex Fraud</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9313-26</link>
+  <description/>
+  <pubDate>Wed, 21 Oct 2026 13:25:04 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9313-26</guid>
+    </item>
+<item>
+  <title>CFTC Secures Federal Court Orders Requiring Former Long Island Resident and His Firm to Pay Over $288 Million for Operating a Commodity Pool Ponzi Scheme</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9311-26</link>
+  <description/>
+  <pubDate>Mon, 19 Oct 2026 18:52:08 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9311-26</guid>
+    </item>
+<item>
+  <title>CFTC Secures Court Order Directing Louisiana Man and Arkansas Woman to Pay Over $31 Million for Digital Assets, Precious Metals Fraud</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9305-26</link>
+  <description/>
+  <pubDate>Wed, 30 Sep 2026 14:56:39 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9305-26</guid>
+    </item>
+<item>
+  <title>CFTC Charges Cash FX Group S.A., and CEO; Three Others With $950 Million Fraud Scheme</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9304-26</link>
+  <description/>
+  <pubDate>Fri, 25 Sep 2026 16:03:00 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9304-26</guid>
+    </item>
+<item>
+  <title>CFTC Secures Court Order Directing Florida Man to Pay Over $6 Million for Options Fraud and Imposing Trading Bans</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9299-26</link>
+  <description/>
+  <pubDate>Tue, 15 Sep 2026 14:11:14 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9299-26</guid>
+    </item>
+<item>
+  <title>CFTC Grants Multiple Whistleblower Awards Totaling Over $150 Million</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9298-26</link>
+  <description/>
+  <pubDate>Mon, 14 Sep 2026 13:00:26 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9298-26</guid>
+    </item>
+
+  </channel>
+</rss>

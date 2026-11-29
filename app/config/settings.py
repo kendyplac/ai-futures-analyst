@@ -152,6 +152,29 @@ class Settings(BaseSettings):
     # accepted - a non-zero value would suggest a cleanup that does not happen.
     derivatives_retention_days: int = 0
 
+    # --- News (Stage 8): public official sources only (no keys, no article text); manual collection. ---
+    news_enabled: bool = False  # gates collection only (commands that fetch); reads always work
+    news_sources: Annotated[list[str], NoDecode] = [  # ids of app.news.sources.SOURCES
+        "okx_announcements", "okx_system_status", "fed_press_all", "fed_press_monetary",
+        "cftc_press_general", "cftc_press_enforcement"]
+    news_user_agent: str = "afa-news/1.0"  # generic on purpose: no personal or contact data
+    news_request_timeout_seconds: float = 10.0
+    news_max_response_bytes: int = 2_000_000  # a larger feed body is refused, never truncated silently
+    news_max_items_per_source: int = 200  # items taken from one response (the rest are counted, not stored)
+    news_requests_per_minute_per_host: int = 6  # feed hosts; OKX endpoints have their own documented pacing
+    news_min_poll_seconds: int = 300  # minimum time between two fetches of one source (a source may need more)
+    news_max_retries: int = 2  # retries after the first attempt, retryable failures only
+    news_request_budget_per_run: int = 30  # HTTP requests of one collection run, all sources together
+    news_job_timeout_seconds: float = 300.0
+    news_max_consecutive_failures: int = 3  # then the source is backed off
+    news_failure_backoff_seconds: int = 1800
+    news_okx_announcement_max_pages: int = 2  # 20 announcements per page
+    news_story_window_hours: int = 48  # items with the same normalised title within this window form one story
+    news_summary_max_chars: int = 500
+    news_max_query_items: int = 20000  # rows one read may examine; narrow the window beyond that
+    # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
+    news_retention_days: int = 0
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -163,7 +186,7 @@ class Settings(BaseSettings):
         "market_symbols", "okx_symbols", "market_timeframes",
         "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
         "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols",
-        "derivatives_long_short_symbols", mode="before",
+        "derivatives_long_short_symbols", "news_sources", mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -351,10 +374,41 @@ class Settings(BaseSettings):
             if bad:
                 checks.append((False, f"symbols do not match the {self.scanner_exchange} perpetual format: {bad[:5]}"))
         checks.extend(self._derivatives_checks(SYMBOL_PATTERNS.get(self.derivatives_exchange)))
+        checks.extend(self._news_checks())
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
         return self
+
+    def _news_checks(self) -> list[tuple[bool, str]]:
+        # local import: the registry is plain data and does not import the config
+        from app.news.sources import SOURCES
+
+        unknown = [s for s in self.news_sources if s not in SOURCES]
+        finite = all(math.isfinite(x) for x in (self.news_request_timeout_seconds, self.news_job_timeout_seconds))
+        agent = self.news_user_agent
+        return [
+            (not unknown, f"news_sources has unknown ids {unknown[:5]}; known: {sorted(SOURCES)}"),
+            (len(set(self.news_sources)) == len(self.news_sources), "news_sources lists a source twice"),
+            (bool(agent) and len(agent) <= 120 and agent.isprintable() and "@" not in agent,
+             "news_user_agent must be 1..120 printable characters without an e-mail address"),
+            (finite and 1 <= self.news_request_timeout_seconds <= 60, "news_request_timeout_seconds must be 1..60"),
+            (10_000 <= self.news_max_response_bytes <= 20_000_000, "news_max_response_bytes must be 10000..20000000"),
+            (1 <= self.news_max_items_per_source <= 1000, "news_max_items_per_source must be 1..1000"),
+            (1 <= self.news_requests_per_minute_per_host <= 60, "news_requests_per_minute_per_host must be 1..60"),
+            (60 <= self.news_min_poll_seconds <= 86400, "news_min_poll_seconds must be 60..86400"),
+            (0 <= self.news_max_retries <= 5, "news_max_retries must be 0..5"),
+            (1 <= self.news_request_budget_per_run <= 500, "news_request_budget_per_run must be 1..500"),
+            (finite and 10 <= self.news_job_timeout_seconds <= 3600, "news_job_timeout_seconds must be 10..3600"),
+            (1 <= self.news_max_consecutive_failures <= 100, "news_max_consecutive_failures must be 1..100"),
+            (60 <= self.news_failure_backoff_seconds <= 86400, "news_failure_backoff_seconds must be 60..86400"),
+            (1 <= self.news_okx_announcement_max_pages <= 10, "news_okx_announcement_max_pages must be 1..10"),
+            (1 <= self.news_story_window_hours <= 168, "news_story_window_hours must be 1..168"),
+            (50 <= self.news_summary_max_chars <= 2000, "news_summary_max_chars must be 50..2000"),
+            (100 <= self.news_max_query_items <= 200_000, "news_max_query_items must be 100..200000"),
+            (self.news_retention_days == 0,
+             "news_retention_days is reserved (no deletion is implemented); only 0 is accepted"),
+        ]
 
     def _derivatives_checks(self, pattern) -> list[tuple[bool, str]]:
         finite = all(math.isfinite(x) for x in (self.derivatives_job_timeout_seconds,

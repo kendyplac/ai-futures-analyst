@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:foaf="http://xmlns.com/foaf/0.1/" xmlns:og="http://ogp.me/ns#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:schema="http://schema.org/" xmlns:sioc="http://rdfs.org/sioc/ns#" xmlns:sioct="http://rdfs.org/sioc/types#" xmlns:skos="http://www.w3.org/2004/02/skos/core#" xmlns:xsd="http://www.w3.org/2001/XMLSchema#" version="2.0" xml:base="https://www.cftc.gov/">
+  <channel>
+    <title>Press Releases</title>
+    <link>https://www.cftc.gov/</link>
+    <description/>
+    <language>en</language>
+    
+    <item>
+  <title>CFTC Staff Issues Advisory Concerning the Use of Crypto Assets to Satisfy Financial Resources Requirements  </title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9331-26</link>
+  <description/>
+  <pubDate>Mon, 23 Nov 2026 22:00:00 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9331-26</guid>
+    </item>
+<item>
+  <title>CFTC Publishes Final Rule Concerning Data Reporting Requirements for Certain Event Contracts </title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9330-26</link>
+  <description/>
+  <pubDate>Mon, 23 Nov 2026 21:00:00 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9330-26</guid>
+    </item>
+<item>
+  <title>CFTC Announces Agenda for December Roundtable on 24/7 Trading</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9327-26</link>
+  <description/>
+  <pubDate>Tue, 17 Nov 2026 15:18:19 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9327-26</guid>
+    </item>
+<item>
+  <title>CFTC Sues Louisiana After State Court Blocks CFTC-Regulated Exchanges</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9326-26</link>
+  <description/>
+  <pubDate>Fri, 13 Nov 2026 21:00:40 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9326-26</guid>
+    </item>
+<item>
+  <title>CFTC Files Lawsuit Against Arkansas as the Agency Defends its Federal Jurisdiction Over Prediction Markets  </title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9325-26</link>
+  <description/>
+  <pubDate>Fri, 13 Nov 2026 15:46:14 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9325-26</guid>
+    </item>
+<item>
+  <title>CFTC Issues Impartial Access Requirements Interpretation</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9323-26</link>
+  <description/>
+  <pubDate>Thu, 05 Nov 2026 22:00:03 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9323-26</guid>
+    </item>
+<item>
+  <title>CFTC Staff Addresses Use of Trust Companies for Daily Settlements</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9322-26</link>
+  <description/>
+  <pubDate>Thu, 05 Nov 2026 18:13:46 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9322-26</guid>
+    </item>
+<item>
+  <title>CFTC and USDA Sign MOU to Protect Integrity of American Agricultural Markets  </title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9321-26</link>
+  <description/>
+  <pubDate>Wed, 04 Nov 2026 14:00:00 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9321-26</guid>
+    </item>
+<item>
+  <title>CFTC Chairman Selig Releases Statement on Equity Perpetual Futures </title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9319-26</link>
+  <description/>
+  <pubDate>Tue, 03 Nov 2026 13:50:00 +0000</pubDate>
+    <dc:creator>dfaulk-white</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9319-26</guid>
+    </item>
+<item>
+  <title>CFTC to Host Roundtable on 24/7 Trading</title>
+  <link>https://www.cftc.gov/PressRoom/PressReleases/9318-26</link>
+  <description/>
+  <pubDate>Wed, 28 Oct 2026 17:00:53 +0000</pubDate>
+    <dc:creator>CCollins</dc:creator>
+    <guid isPermaLink="true">https://www.cftc.gov/PressRoom/PressReleases/9318-26</guid>
+    </item>
+
+  </channel>
+</rss>

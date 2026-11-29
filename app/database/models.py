@@ -1,7 +1,7 @@
 """ORM models.
 
-Infrastructure tables (Stage 2), market data (Stage 3), stream/scanner state (Stages 4, 6) and the
-derivatives foundation (Stage 7.0).
+Infrastructure tables (Stage 2), market data (Stage 3), stream/scanner state (Stages 4, 6), the
+derivatives foundation (Stage 7.0) and news (Stage 8).
 """
 
 from datetime import UTC, datetime
@@ -12,10 +12,12 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     Index,
     JSON,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -275,3 +277,146 @@ class DerivativeCoverageInterval(Base):
     last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     end_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+# --------------------------------------------------------------------------- news (Stage 8)
+#
+# Knowledge time is the time THIS bot saw something (no source can be verified to have published at its
+# stated time): an item is known from first_seen_at, a revision from seen_at, an analysis from analyzed_at.
+# published_at is the source's own claim, kept as a fact; effective_at is the time used for windows and
+# freshness (published_at, never later than first_seen_at; first_seen_at when published_at is missing or
+# lies in the future). Only titles, short feed summaries, URLs and provenance are stored - no article text.
+
+_ID = BigInteger().with_variant(Integer, "sqlite")
+
+
+class NewsStory(Base):
+    """A group of items that report the same release (the same normalised title within the story window)."""
+
+    __tablename__ = "news_stories"
+    __table_args__ = (Index("ix_news_stories_fingerprint", "title_fingerprint", "first_effective_at"),)
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    title_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    first_effective_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+
+
+class NewsItem(Base):
+    """One item of one source, identified by the source's own id (or a stable substitute, see sources.py)."""
+
+    __tablename__ = "news_items"
+    __table_args__ = (
+        UniqueConstraint("source", "source_item_id", name="uq_news_items_key"),
+        Index("ix_news_items_first_seen", "first_seen_at", "id"),
+        Index("ix_news_items_effective", "effective_at", "id"),
+        Index("ix_news_items_url_hash", "url_hash"),
+        CheckConstraint("timestamp_quality IN ('source', 'missing', 'future')", name="timestamp_quality_valid"),
+        CheckConstraint("current_revision >= 1", name="revision_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    source: Mapped[str] = mapped_column(String(48), nullable=False)
+    publisher: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_item_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_url: Mapped[str] = mapped_column(Text, nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    title_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    story_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_stories.id"), nullable=False, index=True)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)  # the source's claim
+    effective_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    timestamp_quality: Mapped[str] = mapped_column(String(16), nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    current_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_tags: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class NewsItemRevision(Base):
+    """One version of an item's title and summary. A changed text adds a revision; nothing is overwritten."""
+
+    __tablename__ = "news_item_revisions"
+    __table_args__ = (
+        UniqueConstraint("item_id", "revision", name="uq_news_item_revisions_key"),
+        Index("ix_news_item_revisions_seen", "item_id", "seen_at"),
+        CheckConstraint("analysis_status IN ('pending', 'done', 'failed')", name="analysis_status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    item_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_items.id"), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)  # short feed summary only (capped), never the article
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    source_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    analysis_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    analysis_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+
+class NewsAnalysis(Base):
+    """The deterministic rule-based analysis of one revision under one rules version (scores 0-100)."""
+
+    __tablename__ = "news_analyses"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "rules_version", name="uq_news_analyses_key"),
+        Index("ix_news_analyses_category", "category"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    revision_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_item_revisions.id"), nullable=False)
+    rules_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    analyzed_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    category_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    rule_strength: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    credibility: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    base_impact: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    confidence: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    relevance: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    market_wide: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    market_relevance: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    evidence: Mapped[list] = mapped_column(JSON, nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class NewsItemSymbol(Base):
+    """A currency named by one analysed revision, how it was matched, and its rule-based direction."""
+
+    __tablename__ = "news_item_symbols"
+    __table_args__ = (
+        UniqueConstraint("analysis_id", "currency", name="uq_news_item_symbols_key"),
+        Index("ix_news_item_symbols_currency", "currency"),
+        CheckConstraint("direction IN ('bullish', 'bearish', 'neutral', 'mixed', 'unknown')", name="direction_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    analysis_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_analyses.id"), nullable=False)
+    currency: Mapped[str] = mapped_column(String(20), nullable=False)
+    match_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    location: Mapped[str] = mapped_column(String(8), nullable=False)
+    matched_text: Mapped[str] = mapped_column(String(64), nullable=False)
+    relevance: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    confidence: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    direction_basis: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    direction_confidence: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+
+
+class NewsSourceState(Base):
+    """Collection state of one source: conditional-GET validators, last outcome, failures and back-off."""
+
+    __tablename__ = "news_source_state"
+
+    source: Mapped[str] = mapped_column(String(48), primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False)
+    backoff_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_items_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)

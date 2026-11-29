@@ -83,3 +83,17 @@ used in the tests are synthetic.
 * Three of the events (SNXX, SNDK, SOXL) were about 26 h old when delivered: real out-of-order
   delivery.
 * Transport failures, malformed frames, batches and other instruments in the tests are synthetic.
+
+## News sources (REAL recorded responses, Stage 8)
+
+`news_*` are REAL, unmodified responses recorded on 2026-11-29 from the build environment with the
+generic User-Agent `afa-news/1.0` (HTTP 200; the four feeds answered 304 to a conditional re-request):
+* `news_okx_announcements_page1.json` / `news_okx_announcement_types.json` - `https://www.okx.com/api/v5/support/
+  announcements` (page 1) and `/announcement-types`. Keyless results are restricted by the request IP: this is the
+  set OKX served to the build environment (US/AUS announcement types);
+* `news_okx_system_status.json` - `/api/v5/system/status` (no maintenance was scheduled: `data` is empty). The
+  maintenance row used in tests (`tests/news_helpers.STATUS_EVENT`) is built from the documented format;
+* `news_fed_press_all.xml`, `news_fed_press_monetary.xml` - Federal Reserve Board press-release RSS (public domain);
+* `news_cftc_press_general.xml`, `news_cftc_press_enforcement.xml` - CFTC press-release RSS (public domain).
+Hostile inputs (XML bombs, external entities, unsafe URLs, malformed rows) and the synthetic items of the news
+tests are SYNTHETIC.

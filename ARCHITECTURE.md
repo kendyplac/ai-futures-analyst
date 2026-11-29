@@ -49,7 +49,7 @@ imported by everyone and import nothing from the app.
 | `market_data` | Exchange REST/WebSocket clients, normalization, gap handling | `core`, `database` |
 | `technical_analysis` | Indicators, multi-timeframe features, market structure | `core`, `market_data` types |
 | `derivatives` | Open interest, funding, liquidations, long/short ratio | `core`, `market_data`, `database` |
-| `news` | Collect news from free sources, dedupe, store | `core`, `database` |
+| `news` | Collect news from approved official sources, dedupe, store revisions, rule-based analysis (Stage 8) | `core`, `config`, `database`, `market_data` (HTTP building blocks, OKX adapter) |
 | `macro` | Economic calendar, event-risk windows | `core`, `database` |
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs | `core`, `news`, `macro` |
 | `signals` | Feature aggregation, scoring, decision | all analysis modules |
@@ -234,3 +234,21 @@ routes and `__main__.py` the `overview` command, which prints the route's JSON. 
 derivatives -> market_data (candle repository, OKX periods). No new tables, migrations, collectors
 or settings; computed on request, nothing cached. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+## News intelligence (Stage 8)
+
+`app/news/` collects six approved official, keyless sources (OKX announcements and system status, Federal
+Reserve and CFTC press-release RSS) and analyses them with deterministic rules - no LLM, no AI classification,
+no signals. `sources.py` is the source registry (credibility, identity rule, poll floor, terms). `fetch.py`
+does conditional GET with size, content-type, redirect, rate and retry limits, reusing the market-data
+`WeightRateLimiter`, `FailureCategory` / `ExchangeError` and cooperative cancellation; the OKX endpoints are two
+additive `OkxSwapAdapter` methods. `parse.py` reads RSS 2.0 / Atom with `defusedxml` (DTDs and entities
+forbidden) and the OKX JSON; `normalize.py` cleans text, URLs and timestamps and forms stable ids.
+`repository.py` stores items, revisions (nothing is overwritten), stories, analyses, symbols and per-source
+state (migration 0006, additive) and reads them point-in-time by this bot's knowledge time (first seen, revision
+seen, analysis computed). `entities.py` and `analysis.py` are pure: symbols with ambiguous-ticker protection,
+categories, 0-100 scores and a direction that is `unknown` unless an explicit event rule applies, each with its
+evidence, under a rules version. `collector.py` runs one collection (disabled unless `AFA_NEWS_ENABLED=true`,
+per-source failure isolation and back-off, run budget and job timeout); `views.py`, `api.py` (read-only
+`/news/*`) and `__main__.py` (CLI, with an optional foreground loop under the existing `SingleInstanceLock`) are
+the read side. News is independent of the derivatives analytics: the Stage 7.5 overview contract is unchanged,
+and both can be read for the same `as_of`. Nothing is scheduled. Details: [docs/NEWS.md](docs/NEWS.md).
