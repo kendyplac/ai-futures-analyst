@@ -23,7 +23,8 @@ Lookback (the oldest slot read), so that a horizon is never missing its start be
 Price + open interest (Stage 7.5-C.2, ``price_oi_view``): the OI bars as above plus the stored candles of the
 mapped timeframe (``alignment.map_timeframe``: 1H -> 1h, 4H -> 4h, 1Dutc -> 1d; OKX candles are requested with
 ``BAR_MAP``, whose 1d bar is OKX "1Dutc", so they are UTC-aligned). Candles are read from the same lookback start
-(by open_time, final only, enough of them for the span) and paired by ``alignment.align``: a candle counts only if
+up to open_time <= as_of - one bar, i.e. only candles that have ENDED by as_of (a candle still forming at as_of is not
+even read, so no count reveals it), final only, enough of them for the span, and paired by ``alignment.align``: a candle counts only if
 final, consistent and ENDED by as_of (market time); its ``ingested_at`` is not consulted - the same "what the
 market had published" basis as the OI rows. A period without a verified candle mapping (e.g. OKX 1D, UTC+8) reads
 no candles and is reported UNALIGNED / UNSUPPORTED by the analytics.
@@ -177,7 +178,8 @@ def price_oi_view(repo: DerivativesRepository, candles: CandleRepository, settin
     if mapping.aligned:  # otherwise the analytics refuse the period; no candles are needed
         tf = mapping.candle_timeframe
         candle_limit = int((as_of - start) / tf.delta) + 2  # every candle that can start in [start, as_of]
-        candle_rows = candles.get_candles(exchange, symbol, tf, limit=candle_limit, start=start, end=as_of)
+        # end filters open_time: open_time <= as_of - bar <=> the candle ends (close_time + 1 ms) by as_of
+        candle_rows = candles.get_candles(exchange, symbol, tf, limit=candle_limit, start=start, end=as_of - tf.delta)
     results = price_oi_analysis(rows, candle_rows, period, as_of=as_of, max_age_seconds=max_age, unit=unit)
     out = _envelope(exchange=exchange, symbol=symbol, as_of=as_of,
                     series={"timeframe": period, "source": source, "period_seconds": seconds, "unit": unit,

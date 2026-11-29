@@ -74,7 +74,10 @@ def expected(client, period, tf, as_of, max_age, unit="coin"):
     start = as_of - (24 * H + timedelta(seconds=max_age) + tf.delta)
     rows = client.repo.query("open_interest", exchange="okx", symbol=SYM, as_of=as_of, start=start,
                              filters={"source": history_source(period), "period_seconds": int(tf.delta.total_seconds())})
-    cs = client.candles.get_candles("okx", SYM, tf, limit=10_000, start=start, end=as_of)
+    # only candles that have ENDED by as_of: open_time <= as_of - one bar (close_time + 1 ms <= as_of); an independent
+    # statement of the boundary, so the reference does not share a look-ahead assumption with the view
+    cs = [c for c in client.candles.get_candles("okx", SYM, tf, limit=10_000, start=start, end=as_of)
+          if c.close_time + MS <= as_of]
     res = price_oi_analysis(rows, cs, period, as_of=as_of, max_age_seconds=max_age, unit=unit)
     return json.loads(json.dumps(exact_json({k: v.as_dict() for k, v in res.items()})))
 
@@ -177,6 +180,22 @@ def test_a_candle_ending_exactly_at_as_of_is_used_one_ending_later_is_not(client
     assert at["price"]["to_time"] == iso(T)
     just_before = client.get(PATH, params={"as_of": iso(T - MS)}).json()["results"]["1h"]
     assert just_before["price"]["to_time"] == iso(T - H)  # the candle ending at T is not closed at T - 1 ms
+
+
+def test_a_candle_ending_after_as_of_changes_nothing_in_the_response(client):
+    """C.2 corrective fix: a candle that has not ended by as_of is not even read - no count, no rejection."""
+    seed(client, [str(100 + i) for i in range(25)], [str(60000 + i) for i in range(25)])
+    on_grid = client.get(PATH, params={"as_of": iso(T)}).json()
+    client.candles.save_candles([candle(T + H, "99999")])  # opens AT as_of, ends 1 h later
+    assert client.get(PATH, params={"as_of": iso(T)}).json() == on_grid
+    assert on_grid["parameters"]["candles_read"] == 25
+    assert all("candles_after_as_of" not in r["rejected"] for r in on_grid["results"].values())
+    mid_bar = T + 30 * M  # the candle ending at T + 1 h is still forming at as_of
+    with_forming = client.get(PATH, params={"as_of": iso(mid_bar)}).json()
+    assert with_forming["parameters"]["candles_read"] == 25  # the forming candle is not read
+    assert all("candles_after_as_of" not in r["rejected"] for r in with_forming["results"].values())
+    assert with_forming["results"] == expected(client, "1H", Timeframe.H1, mid_bar, OI_MAX_AGE_1H)
+    assert {r["status"] for r in with_forming["results"].values()} == {"OK"}
 
 
 def test_lookback_and_candle_limit_reach_the_24h_start_of_the_oldest_still_fresh_series(client, monkeypatch):
