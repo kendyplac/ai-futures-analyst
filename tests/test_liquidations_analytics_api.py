@@ -203,7 +203,8 @@ def test_api_without_database_no_data_and_get_only(engine):
                      "/derivatives/open-interest/{exchange}/{symbol}/changes": ["get"],
                      "/derivatives/long-short/{exchange}/{symbol}/changes": ["get"],
                      "/derivatives/funding/{exchange}/{symbol}/changes": ["get"],
-                     "/derivatives/liquidations/{exchange}/{symbol}/windows": ["get"]}
+                     "/derivatives/liquidations/{exchange}/{symbol}/windows": ["get"],
+                     "/derivatives/price-oi/{exchange}/{symbol}/changes": ["get"]}
 
 
 # ------------------------------------------------------------------ CLI

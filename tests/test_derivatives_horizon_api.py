@@ -136,7 +136,8 @@ def test_the_four_routes_are_additive_and_read_only():
            "/derivatives/funding/{exchange}/{symbol}/changes", "/derivatives/liquidations/{exchange}/{symbol}/windows"}
     old = {"/derivatives/funding/{exchange}/{symbol}", "/derivatives/open-interest/{exchange}/{symbol}",
            "/derivatives/long-short/{exchange}/{symbol}", "/derivatives/liquidations/{exchange}/{symbol}"}
-    assert new | old == set(paths) and all(ops == ["get"] for ops in paths.values())
+    c2 = {"/derivatives/price-oi/{exchange}/{symbol}/changes"}  # Stage 7.5-C.2
+    assert new | old | c2 == set(paths) and all(ops == ["get"] for ops in paths.values())
 
 
 # ------------------------------------------------------------------ open interest

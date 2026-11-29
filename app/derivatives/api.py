@@ -360,3 +360,35 @@ def liquidation_windows_endpoint(
         return _error(503, "database_not_configured", "No database is configured.")
     return _horizon_response(lambda: liquidation_windows_view(
         DerivativesRepository(engine), get_settings(), exchange=exchange, symbol=symbol, as_of=as_of))
+
+
+@router.get("/price-oi/{exchange}/{symbol}/changes")
+def price_oi_changes_endpoint(
+    exchange: Annotated[Literal["okx"], Path()],
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{2,40}$")],
+    engine: Annotated[Engine | None, Depends(get_engine)],
+    timeframe: Annotated[str, Query(max_length=8, description="OKX open-interest bar size; candles are verified for 1H, 4H and 1Dutc")] = "1H",
+    unit: Literal["contracts", "coin", "usd"] = "coin",
+    as_of: Annotated[datetime | None, _AS_OF] = None,
+) -> Any:
+    """Price change (candle close) vs open-interest change over 1h / 4h / 24h of one instrument, paired at the same
+    bar ends, as known at ``as_of`` (Stage 7.5-B.1). The four price/OI combinations are descriptions of two measured
+    changes, not positioning or a forecast. Not a signal."""
+    from app.derivatives.horizon_views import price_oi_view
+    from app.market_data.okx import OkxSwapAdapter
+    from app.market_data.repository import CandleRepository
+
+    symbol = symbol.upper()
+    if not _USDT_SWAP.fullmatch(symbol):
+        return _error(422, "invalid_symbol", "symbol must be an OKX USDT perpetual, e.g. BTC-USDT-SWAP")
+    if timeframe not in OkxSwapAdapter.OI_HISTORY_PERIODS:
+        return _error(422, "invalid_timeframe", f"timeframe must be an OKX open-interest bar size, one of "
+                                                f"{list(OkxSwapAdapter.OI_HISTORY_PERIODS)} (snapshots have no bars)")
+    as_of, err = _resolve_as_of(as_of)
+    if err is not None:
+        return err
+    if engine is None:
+        return _error(503, "database_not_configured", "No database is configured.")
+    return _horizon_response(lambda: price_oi_view(
+        DerivativesRepository(engine), CandleRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
+        period=timeframe, as_of=as_of, unit=unit))
