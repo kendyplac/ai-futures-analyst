@@ -64,7 +64,7 @@ CONTRACT_VERSION = 1
 COMPONENTS = ("funding", "open_interest", "long_short", "liquidations", "price")
 UNALIGNABLE_COMPONENTS = ("open_interest", "long_short")  # bar series that may be UNALIGNED with candles
 HORIZONS: dict[str, int] = {"1h": 3600, "4h": 4 * 3600, "24h": 24 * 3600}  # approved Stage 7.5 horizons (seconds)
-# Top-level keys of the future overview payload (filled by later checkpoints); the contract is stable.
+# Top-level keys of the overview payload (``horizon_views.overview_view``, Stage 7.5-C.3); the contract is stable.
 OVERVIEW_KEYS = ("contract_version", "exchange", "symbol", "as_of", "components", "price_alignment",
                  "horizons", "data_quality", "limitations", "meaning")
 _ONE_MS = timedelta(milliseconds=1)

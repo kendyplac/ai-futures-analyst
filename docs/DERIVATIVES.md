@@ -7,6 +7,8 @@ liquidations. No API keys, no orders, no signals.
 **Stage 7.1** added the funding-rate collector, **Stage 7.2** the open-interest collector and
 **Stage 7.3** the long/short ratio collector and **Stage 7.4** the liquidation stream collector (all
 below). Nothing is scheduled; collection is manual and disabled by default (`AFA_DERIVATIVES_ENABLED=false`).
+**Stage 7.5** added read-only horizon analytics (1h / 4h / 24h changes, price vs open interest,
+liquidation windows) and an overview of one instrument at one `as_of`, as routes and a CLI command.
 
 ## Stage 7.1 - funding-rate collector (OKX)
 
@@ -353,6 +355,243 @@ The pattern looks like at most about one push per instrument per second, but OKX
 rule, so it is not assumed. Treat every count as a lower bound of what OKX published, never as a
 total.
 
+## Stage 7.5 - horizon analytics and overview (read-only)
+
+Changes over fixed horizons of the stored funding, open-interest, long/short and liquidation data,
+price vs open interest, and an overview of one instrument at one `as_of`. Everything is computed on
+request from the database: no new tables, collectors, migrations or settings, no network, and no
+change to the Stage 7.1-7.4 routes and views. Descriptive only: no score, direction, signal or
+recommendation.
+
+```bash
+curl 'http://127.0.0.1:8000/derivatives/open-interest/okx/BTC-USDT-SWAP/changes?timeframe=1H&unit=coin'
+curl 'http://127.0.0.1:8000/derivatives/long-short/okx/BTC-USDT-SWAP/changes?dataset=top_positions&timeframe=1H'
+curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP/changes?kind=settled'
+curl 'http://127.0.0.1:8000/derivatives/liquidations/okx/BTC-USDT-SWAP/windows'
+curl 'http://127.0.0.1:8000/derivatives/price-oi/okx/BTC-USDT-SWAP/changes?timeframe=1H'
+curl 'http://127.0.0.1:8000/derivatives/overview/okx/BTC-USDT-SWAP?as_of=2026-11-29T18:00:00Z'
+python -m app.derivatives overview --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --as-of 2026-11-29T18:00:00Z
+```
+
+### Routes (GET only)
+
+| Route | Parameters (default) |
+|---|---|
+| `/derivatives/open-interest/{exchange}/{symbol}/changes` | `timeframe` (`1H`): an OKX OI bar size, `snapshot` is rejected; `unit` (`coin`): `contracts` / `coin` / `usd`; `as_of` |
+| `/derivatives/long-short/{exchange}/{symbol}/changes` | `dataset` (`accounts`): `accounts` / `top_accounts` / `top_positions` / `currency_accounts`; `timeframe` (`1H`): a bar size the dataset offers (`currency_accounts`: 5m / 1H / 1D); `as_of` |
+| `/derivatives/funding/{exchange}/{symbol}/changes` | `kind` (`settled`): `settled` / `estimate`; `as_of` |
+| `/derivatives/liquidations/{exchange}/{symbol}/windows` | `as_of` |
+| `/derivatives/price-oi/{exchange}/{symbol}/changes` | `timeframe` (`1H`): an OKX OI bar size, candles exist only for `1H` / `4H` / `1Dutc` (see the mapping below); `unit` (`coin`): `contracts` / `coin` / `usd`; `as_of` |
+| `/derivatives/overview/{exchange}/{symbol}` | `timeframe` (`1H`): an OKX bar size; `unit` (`coin`): `contracts` / `coin` / `usd`; `long_short_dataset` (`accounts`): `accounts` / `top_accounts` / `top_positions`; `funding_kind` (`settled`): `settled` / `estimate`; `as_of` |
+
+* `exchange` must be `okx`. `symbol` is upper-cased and must be an OKX USDT perpetual
+  (`BTC-USDT-SWAP`); for `currency_accounts` it is a currency (`BTC`). OKX bar sizes:
+  5m, 15m, 30m, 1H, 2H, 4H, 6H, 12H, 1D, 2D, 3D, 5D, 1W, 6Hutc, 12Hutc, 1Dutc, 2Dutc, 3Dutc,
+  5Dutc, 1Wutc (case-sensitive: `1h` is not `1H`).
+* `as_of`: an ISO time **with** a timezone (`Z` or an offset), normalised to UTC; default now; a
+  naive or future `as_of` is rejected.
+* Errors: `{"error": {"category", "message"}}` with 422 `invalid_symbol` / `invalid_timeframe` /
+  `invalid_as_of` / `invalid_parameter`, 500 `invalid_configuration` (a setting the analytics cannot
+  use, see below), 503 `database_not_configured` / `database_error`. A value outside a fixed list
+  (`unit`, `dataset`, `kind`, ...) or a `timeframe` longer than 8 characters gets FastAPI's own 422
+  body.
+* Single routes answer `{exchange, symbol, as_of, series, parameters, results, meaning,
+  limitations}`. `results` holds `1h`, `4h` and `24h`, each the analytics' own result, unchanged;
+  `parameters` lists the thresholds, the lookback start and the rows read.
+
+### Horizons, statuses and precedence
+
+The horizons are fixed: **1h, 4h, 24h** (`alignment.HORIZONS`). Statuses: `OK`, `NO_DATA`, `STALE`,
+`INSUFFICIENT_HISTORY`, `MISSING_VALUE`, `UNALIGNED`, `UNSUPPORTED`, `INVALID`. The first failing
+check wins:
+
+* **open interest** (`oi_price.open_interest_changes`): UNSUPPORTED (not an OKX OI period, or a
+  horizon that is not a whole number of bars, e.g. 1h on 4H bars) - NO_DATA - INVALID (several
+  latest bars) - STALE - INVALID / INSUFFICIENT_HISTORY (several start bars / no bar ending exactly
+  one horizon earlier) - INVALID (a rejected or negative value at either end) - MISSING_VALUE (no
+  value in the requested unit) - INVALID (a unit or currency change, or a change that cannot be
+  computed);
+* **price + OI** (`oi_price.price_oi_analysis`): UNALIGNED / UNSUPPORTED (the period has no verified
+  candle mapping), then as open interest, then for the start and then the latest candle INVALID
+  (conflicting candles) / INSUFFICIENT_HISTORY (no final candle ends there) and INVALID (a close
+  that is not a positive number);
+* **long/short** (`long_short_changes`): UNSUPPORTED (dataset, period, horizon) - NO_DATA - INVALID
+  (several latest bars) - STALE - INSUFFICIENT_HISTORY / INVALID (start) - INVALID (a negative,
+  non-finite, float or non-numeric ratio) - MISSING_VALUE (a bar without a ratio) - INVALID;
+* **funding** (`funding_changes`): UNSUPPORTED (kind) - NO_DATA - INVALID (several latest rows);
+  settled: INVALID (bad latest interval), UNSUPPORTED (horizon not a whole number of the latest
+  funding interval: with 8 h funding, 1h and 4h are UNSUPPORTED); STALE (age); estimates: INVALID
+  (the latest estimate targets a funding time before it was observed), STALE (its target has
+  passed); INSUFFICIENT_HISTORY - INVALID (several start rows) - INVALID (bad values) -
+  MISSING_VALUE (no rate, then no interval) - INVALID;
+* **liquidations** (`liquidation_windows`): UNSUPPORTED (exchange) - INVALID - NO_DATA (no event and
+  no coverage) - STALE (the stream's last sign of life is too old) - INSUFFICIENT_HISTORY (coverage
+  below the minimum) - OK.
+
+A non-OK result carries no numbers, with one exception: STALE and INSUFFICIENT_HISTORY liquidation
+windows keep the OBSERVED counts and sums with their coverage - incomplete, never complete. Every
+OI, price and long/short result lists the rejected input rows (`rejected`: provisional, wrong
+length, not yet available, duplicates, candle counters).
+
+Changes are exact Decimals (absolute), percentages are rounded to 50 digits and None for a zero
+start, and directions follow the sign of the exact change (UP / DOWN / FLAT, no threshold). Nothing
+is interpolated, forward-filled or replaced by a neighbouring bar.
+
+### Timeframe mapping (price comparisons only)
+
+| OKX period | Candles | State |
+|---|---|---|
+| `1H` | `1h` | OK |
+| `4H` | `4h` | OK |
+| `1Dutc` | `1d` (OKX `1Dutc`, UTC days) | OK |
+| `1D` | - | **UNALIGNED**: OKX 1D bars are UTC+8 days, 8 hours off the UTC candles; use `1Dutc` |
+| anything else | - | UNSUPPORTED (never guessed) |
+
+Open-interest and long/short changes need no candles, so they accept every bar size the series
+offers, including `1D`. The overview passes its one `timeframe` to open interest, price + OI and
+long/short, so `1D` there gives OI and long/short results but UNALIGNED price statuses.
+
+### `as_of`, availability and look-ahead
+
+* Reads use `Knowledge.AVAILABLE`: a row counts only when `available_at <= as_of` - what the exchange
+  had published by then, not what this bot had received (`received_at` is not checked). Provisional
+  rows are not read.
+* A bar also needs `period_end <= as_of`; a final bar is stored only after its end plus the finality
+  grace. A settled funding rate is usable from `max(funding_time, event_time, available_at)` (the
+  funding time plus the grace), an estimate from `max(event_time, available_at)`.
+* Liquidation windows are `[as_of - h, as_of)` by `event_time`, with events received by `as_of`; an
+  event received later is ignored and not counted. Coverage intervals are used as known at `as_of`.
+* **Candles** are judged by market time: a candle's end is `close_time + 1 ms`
+  (`close_time = open_time + timeframe - 1 ms`). The price view reads only final candles with
+  `open_time <= as_of - one bar`, i.e. candles that have ENDED by `as_of`; a candle still forming at
+  `as_of` is not read at all, so no count reveals it. A candle is paired with the OI bar whose
+  `period_end` equals the candle's end, never through `open_time`. The candle's `ingested_at` is not
+  consulted: a candle stored after a historical `as_of` is used for it (what the market had closed
+  by then).
+* Rows that became available (or candles that ended) after `as_of` never change a result. Data
+  backfilled LATER for earlier periods is used for a past `as_of`, because the market had published
+  it by then: a past `as_of` shows what the exchange had published, not what this bot had stored at
+  that time.
+
+### Coverage (OK results only, never changes a status)
+
+* **Long/short** - the bar grid `latest, latest - bar, ..., start` (`expected = horizon / bar + 1`):
+  `present` (grid ends with one usable bar), `ambiguous` (duplicated), `missing = expected - present -
+  ambiguous` (never negative), `missing_ends` (the first 10, newest first), `fraction = present /
+  expected` (0..1). A bar ending BETWEEN grid points is counted in `off_grid` / `off_grid_ends` (the
+  first 10, newest first) and never fills a grid point; no timestamp is rounded or shifted.
+* **Settled funding** - the same on the grid of the window interval I (the one known interval of the
+  settlements after the start), with `missing_times`, `off_grid_times` and `gaps` (consecutive present
+  grid points more than I apart). If the interval changes, is unknown or does not divide the window,
+  only `present` / `ambiguous` are given and the grid fields are `null` with a reason.
+* **Estimates** - `observations`, `ambiguous`, `max_gap_seconds`; no expected count (estimates are
+  collected on demand, there is no sampling cadence).
+* Open interest and price results have no coverage block; their `rejected` counters describe the input.
+
+### Funding
+
+* **settled**: the value is `realized_rate` only (never `rate` as a fallback). START is the settlement
+  at EXACTLY `latest - horizon`; the horizon must be a whole number of the latest funding interval.
+  Fresh while `as_of - funding_time <= max age + the latest interval` (a settled rate is current
+  until the next settlement).
+* **estimate**: the value is `rate`. LATEST is the newest observation, fresh while its age `<= max
+  age`; if its `funding_time` is at or before `as_of`, the settlement it predicts has passed and the
+  result is **STALE** (the reason says so and `to_funding_time` is kept). START is the newest
+  observation at or before `latest - horizon`, never a later one, and at most the tolerance before
+  it (`lag_seconds`); otherwise INSUFFICIENT_HISTORY. Both settlement targets are shown;
+  `DIFFERENT_SETTLEMENT` compares predictions for different periods (with a caveat and no percent).
+* Both kinds compare on one basis: the rates as published when both intervals are equal ("raw"),
+  otherwise both ends scaled to 8 hours ("8h_equivalent", simple scaling; a non-terminating value is
+  rounded to 50 digits and listed in `rounded_endpoints`). An unknown interval at either end is
+  MISSING_VALUE. `basis_points = absolute x 10000`; a percent only when both values have the same
+  strict sign and a non-zero start. No annualisation; the payment convention is a labelled general
+  reference only.
+
+### Liquidations
+
+A **partial sample** of OKX's public stream, as in Stage 7.4: events are lost while disconnected and
+there is no backfill. Per window: events, contracts and coin per side and in total, an estimated
+notional at bankruptcy price only when every currency conversion is verified, and the long / short
+distribution. Coverage is **stream-wide**, not per instrument, so a symbol the collector did not
+subscribe to can show coverage without events. A window with less than the minimum coverage (default
+90 %) is INSUFFICIENT_HISTORY, so a 24h window needs the stream to have listened for most of the last
+24 hours. Even an OK window is a sample, never a market total.
+
+### Thresholds (settings)
+
+| Series | Max age / limit (defaults) |
+|---|---|
+| open interest bars | `FRESHNESS_OPEN_INTEREST_SECONDS` + one bar + `INTERVAL_FINALITY_GRACE_SECONDS` (1H: 900 + 3600 + 300 = 4800 s) |
+| long/short bars | `FRESHNESS_LONG_SHORT_SECONDS` + one bar + grace (1H: 7200 + 3600 + 300 = 11100 s) |
+| funding | `FRESHNESS_FUNDING_SECONDS` (1800 s; settled adds the latest interval: 30600 s for 8 h); the estimate tolerance is the same value and must stay below 3600 s, otherwise `invalid_configuration` (500) |
+| liquidations | max silence `FRESHNESS_LIQUIDATIONS_SECONDS` (300 s), minimum coverage `LIQUIDATIONS_MIN_COVERAGE` (0.9) |
+
+Lookback: bar series from `as_of - (24 h + max age + one bar)`, funding from `as_of - 48 h`,
+liquidations `[as_of - 24 h, as_of)`.
+
+### Overview (`/derivatives/overview/...`, CLI `overview`)
+
+The keys are fixed (`alignment.OVERVIEW_KEYS`, `contract_version` 1): `contract_version`, `exchange`,
+`symbol`, `as_of`, `components`, `price_alignment` (the timeframe mapping), `horizons`, `data_quality`,
+`limitations`, `meaning`.
+
+* `components` always has `funding`, `open_interest`, `long_short`, `liquidations`, `price`, in that
+  order. Each is `{outcome, parameters, error, horizon_statuses, analytics}`: `analytics` is exactly
+  what that component's own route returns for the same `as_of` and parameters (nothing is
+  recomputed), `horizon_statuses` its status per horizon. One `as_of` (resolved once) is used for
+  every component; `timeframe` is shared by open interest, price and long/short, `unit` by open
+  interest and price.
+* **Failure isolation**: a component that cannot be computed has `outcome: "error"` and `error:
+  {status_code, category, message}` with the categories of its own route (500
+  `invalid_configuration`, 422 `invalid_parameter`, 503 `database_error`); `analytics` is `null` and
+  the other components are unaffected. The response is still 200 - also when the tables are missing
+  and every component fails. The whole request fails only for the route's own validation (422), a
+  missing database configuration (503) or an unexpected error.
+* `data_quality`: `components_available`, `components_with_errors` and `non_ok_statuses` (the non-OK
+  statuses per component). It is a count, not a score.
+* No component-level freshness state is derived (the 7.5-A `ComponentStatus` is not filled): price
+  has no defined component freshness, and the analytics judge freshness per horizon.
+
+CLI (database only, no network; it builds no exchange adapter):
+
+```bash
+python -m app.derivatives overview --symbols BTC-USDT-SWAP,ETH-USDT-SWAP           # as_of = now
+python -m app.derivatives overview --symbols BTC-USDT-SWAP --as-of 2026-11-29T18:00:00Z --timeframe 4H \
+    --unit usd --long-short-dataset top_positions --funding-kind estimate
+```
+
+It prints a JSON list with, per symbol and in the given order, exactly the API's JSON for the same
+parameters; all symbols share one `as_of` (default now). It validates like the route: symbols must
+be OKX USDT perpetuals, `--timeframe` an OKX bar size, `--as-of` timezone-aware and not in the
+future. Exit codes: 0 ok, 2 invalid arguments or `AFA_DATABASE_URL` not set.
+
+### Limitations
+
+* Results exist only for periods in which the collectors ran; nothing is scheduled.
+* "As known at `as_of`" means as the exchange had published it (`available_at`), not as this bot had
+  stored it; candles likewise by market time.
+* OKX `1D` (UTC+8) cannot be compared with candles (UNALIGNED); use `1Dutc`.
+* Settled-funding coverage infers its interval from the STORED settlements only: a settlement
+  missing from storage contributes no interval, so a schedule change inside a gap is not seen and
+  the expected count can be too high or too low (a fraction of 1 still requires every grid point to
+  be stored).
+* Estimates are collected on demand: a horizon needs an earlier observation within the tolerance,
+  and estimate coverage has no expected count.
+* Liquidations are a sample with stream-wide coverage and no backfill.
+* Open interest in USD also moves with price alone; a price / OI combination describes two measured
+  changes, not who opened or closed positions.
+* Horizons are fixed and the knowledge mode is `available`; neither can be changed per request.
+* Each request reads the database anew (the overview several series); nothing is cached or stored.
+
+**Live check (2026-11-29, temporary SQLite, BTC-USDT-SWAP and ETH-USDT-SWAP).** Data collected with
+the existing commands: 3 days of 1h / 4h candles, 3 days of settled funding, one estimate snapshot,
+2 days of 1H and 3 days of 4H open interest, 2 days of 1H long/short (3 datasets) and 120 s of the
+liquidation stream. The overview at `as_of` 18:12:54Z had open interest, long/short and price OK at
+1h / 4h / 24h, settled funding OK at 24h (1h / 4h UNSUPPORTED: 8 h funding), and liquidations
+INSUFFICIENT_HISTORY (coverage 2.7 % of the last hour). With `timeframe=4H`, long/short was NO_DATA
+(no 4H bars collected) and estimates INSUFFICIENT_HISTORY (a single observation). The CLI output was
+identical to the HTTP response, and the BTC 24h OI values and candle closes matched the stored rows.
+
 ## Modules (`app/derivatives/`)
 
 | File | Responsibility |
@@ -367,8 +606,15 @@ total.
 | `long_short_analytics.py` | Descriptive long/short statistics of one series, calculated shares (pure functions) |
 | `liquidations.py` | Stage 7.4 liquidation stream collector (async, explicit start), record builder, `liquidation_view` / `stream_health` |
 | `liquidations_analytics.py` | Descriptive liquidation statistics of one instrument, coverage summary, limitations (pure functions) |
+| `alignment.py` | Stage 7.5-A: overview contract (`OVERVIEW_KEYS`, `COMPONENTS`, `HORIZONS`, `DataState`), OKX period -> candle timeframe mapping, point-in-time bucket/candle alignment (pure) |
+| `horizon_change.py` | Shared horizon machinery: statuses, exact-end bar series, change arithmetic (pure) |
+| `oi_price.py` | Stage 7.5-B.1: open-interest change and price vs open interest over the horizons (pure) |
+| `long_short_changes.py` | Stage 7.5-B.2: long/short ratio change and calculated long share over the horizons (pure) |
+| `funding_changes.py` | Stage 7.5-B.2: funding level and change over the horizons, settled and estimates (pure) |
+| `liquidation_windows.py` | Stage 7.5-B.3: liquidation windows of one instrument with stream coverage (pure) |
+| `horizon_views.py` | Stage 7.5-C: read side for the routes and the CLI - reads the database at `as_of`, thresholds from settings, the overview |
 | `collecting.py` | Shared collector pieces: enable check, run limits (budget, circuit breaker), job timeout, instrument selection |
-| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`, `/open-interest/...`, `/long-short/...`, `/liquidations/...`; CLI |
+| `api.py`, `__main__.py` | Read-only `GET /derivatives/funding/...`, `/open-interest/...`, `/long-short/...`, `/liquidations/...` and the Stage 7.5 routes (`.../changes`, `.../windows`, `/price-oi/...`, `/overview/...`); CLI |
 | `schemas.py` | Dataset registry: table, natural key, allowed filters, unit of every numeric column |
 | `repository.py` | Idempotent batch upserts and point-in-time reads (`as_of` is mandatory); no network |
 | `freshness.py` | `OK / STALE / PARTIAL / NO_DATA / UNSUPPORTED`, coverage of a time window, per-metric thresholds |
@@ -479,7 +725,7 @@ counts beyond `last_seen_at` or `as_of`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENABLED` | false | master switch (Stage 7.0: no collector exists yet) |
+| `ENABLED` | false | gates collection only: the commands that call OKX (`funding-current`, `funding-history`, `oi-current`, `oi-backfill`, `ls-current`, `ls-backfill`, `liquidations-start`) refuse to run while it is false; the read-only routes and commands work regardless |
 | `EXCHANGE` | okx | only OKX offers the needed public endpoints |
 | `MAX_SYMBOLS` | 50 | instruments tracked at most (1..500) |
 | `LONG_SHORT_SYMBOLS` | empty | explicit list (exchange format); empty = most liquid up to the next limit |

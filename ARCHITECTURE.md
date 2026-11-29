@@ -221,3 +221,16 @@ The repository's conflict check is now dataset-specific (`Dataset.ignored_for_co
 liquidations, a later re-delivery is a duplicate. No new tables or migrations, and no scanner
 integration.
 
+Stage 7.5 adds read-only horizon analytics over 1h / 4h / 24h in pure modules that never read
+storage, the network or the clock: `alignment.py` (the overview contract, the OKX period -> candle
+timeframe mapping and point-in-time bucket/candle alignment), `horizon_change.py` (statuses, the
+exact-end bar series and change arithmetic, shared by the bar analytics), `oi_price.py` (open
+interest and price vs open interest), `long_short_changes.py`, `funding_changes.py` and
+`liquidation_windows.py`. `horizon_views.py` is their only database side: it reads one series as
+known at `as_of` (`Knowledge.AVAILABLE`, candles by market time and only once ended), derives the
+thresholds from the settings, passes the rows unchanged to the analytics and builds the response
+envelope and the overview, which isolates a failing component. `api.py` exposes six additive GET
+routes and `__main__.py` the `overview` command, which prints the route's JSON. Dependencies:
+derivatives -> market_data (candle repository, OKX periods). No new tables, migrations, collectors
+or settings; computed on request, nothing cached. Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
+

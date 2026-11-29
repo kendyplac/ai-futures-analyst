@@ -125,8 +125,8 @@ class Settings(BaseSettings):
     scanner_keep_runs: int = 50  # stored scan runs; older RUN records (not market data) are pruned
     scanner_weights: dict[str, float] = dict(DEFAULT_SCANNER_WEIGHTS)  # partial overrides merge with defaults
 
-    # --- Derivatives (Stage 7): public, read-only market data. 7.0 = foundation only, no collectors. ---
-    derivatives_enabled: bool = False  # nothing collects anything until a later stage turns this on
+    # --- Derivatives (Stage 7): public, read-only market data; manual collectors, nothing scheduled. ---
+    derivatives_enabled: bool = False  # gates collection only (commands that call OKX); reads always work
     derivatives_exchange: Literal["okx"] = "okx"  # the only exchange with the needed public endpoints
     derivatives_max_symbols: int = 50  # instruments tracked at most (most liquid first)
     derivatives_long_short_symbols: Annotated[list[str], NoDecode] = []  # empty = most liquid, up to the max below

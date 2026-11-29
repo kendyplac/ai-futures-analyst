@@ -1,5 +1,5 @@
-"""Derivatives CLI (Stage 7.1 funding, 7.2 open interest, 7.3 long/short, 7.4 liquidations). One-shot
-commands; nothing runs in the background (``liquidations-start`` runs in the foreground until stopped).
+"""Derivatives CLI (Stage 7.1 funding, 7.2 open interest, 7.3 long/short, 7.4 liquidations, 7.5 overview).
+One-shot commands; nothing runs in the background (``liquidations-start`` runs in the foreground until stopped).
 
     python -m app.derivatives funding-current [--symbols A,B]
     python -m app.derivatives funding-history --symbols A,B (--days N | --start ISO --end ISO)
@@ -26,10 +26,15 @@ commands; nothing runs in the background (``liquidations-start`` runs in the for
     python -m app.derivatives liquidations-analytics --symbols A,B [--hours 24] [--bucket 3600]
     python -m app.derivatives liquidations-status [--hours 24]
 
+    python -m app.derivatives overview --symbols A,B [--timeframe 1H] [--as-of ISO] [--unit coin]
+                                       [--long-short-dataset accounts] [--funding-kind settled]
+
 ``funding-current``, ``funding-history``, ``oi-current``, ``oi-backfill``, ``ls-current``,
 ``ls-backfill`` and ``liquidations-start`` call the OKX public API / WebSocket (no keys) and need
 AFA_DERIVATIVES_ENABLED=true; all other commands only read the database. For ``currency_accounts``
 the symbol is a currency (e.g. BTC). There is no liquidation backfill: OKX documents no history.
+``overview`` prints, for each symbol and ONE shared as_of, the same JSON as
+``GET /derivatives/overview/okx/{symbol}`` with the same parameters (``horizon_views.overview_view``).
 """
 
 import argparse
@@ -156,6 +161,13 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
         p.add_argument("--bucket", type=int, default=3600, help="bucket seconds for analytics")
     lqst = sub.add_parser("liquidations-status", help="stream coverage, freshness and events per instrument (database only)")
     lqst.add_argument("--hours", type=int, default=24)
+    ov = sub.add_parser("overview", help="analytics overview at one as_of, as GET /derivatives/overview (database only)")
+    ov.add_argument("--symbols", required=True, help="OKX USDT perpetuals, e.g. BTC-USDT-SWAP,ETH-USDT-SWAP")
+    ov.add_argument("--timeframe", default="1H", help="OKX bar size shared by open interest, price + OI and long/short")
+    ov.add_argument("--as-of", type=_iso, help="ISO time with timezone; default now; never in the future")
+    ov.add_argument("--unit", choices=["contracts", "coin", "usd"], default="coin")
+    ov.add_argument("--long-short-dataset", choices=["accounts", "top_accounts", "top_positions"], default="accounts")
+    ov.add_argument("--funding-kind", choices=["settled", "estimate"], default="settled")
     args = ap.parse_args(argv)
 
     settings = get_settings()
@@ -176,6 +188,8 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
         return _long_short(args, settings, repo, now, adapter_factory)
     if args.cmd.startswith("liquidations-"):
         return _liquidations(args, settings, repo, engine, now, adapter_factory, ws_connect)
+    if args.cmd == "overview":
+        return _overview(args, settings, repo, engine, now)
 
     if args.cmd in ("funding-current", "funding-history"):
         if adapter_factory is None:
@@ -507,6 +521,35 @@ def _liquidations_start(args: argparse.Namespace, settings: Any, repo: Derivativ
         return 1
     return 0 if report.unsaved == 0 and report.events_unsavable == 0 and not (report.stop_reason or "").startswith(("circuit_open", "database_error",
                                                                                      "subscription_rejected")) else 1
+
+
+def _overview(args: argparse.Namespace, settings: Any, repo: DerivativesRepository, engine: Any, now: datetime) -> int:
+    """Stage 7.5: the overview of each symbol at ONE as_of, validated like the API route; database only."""
+    from app.derivatives.api import _USDT_SWAP
+    from app.derivatives.horizon_views import overview_view
+    from app.market_data.okx import OkxSwapAdapter
+    from app.market_data.repository import CandleRepository
+
+    symbols = _symbols(args.symbols)
+    bad = [s for s in symbols if not _USDT_SWAP.fullmatch(s)]
+    if not symbols or bad:
+        print(f"invalid request: symbols must be OKX USDT perpetuals, e.g. BTC-USDT-SWAP; got {bad or args.symbols!r}",
+              file=sys.stderr)
+        return 2
+    if args.timeframe not in OkxSwapAdapter.OI_HISTORY_PERIODS:
+        print(f"invalid request: timeframe must be an OKX bar size, one of {list(OkxSwapAdapter.OI_HISTORY_PERIODS)}",
+              file=sys.stderr)
+        return 2
+    as_of = now if args.as_of is None else args.as_of  # _iso: timezone required, normalised to UTC
+    if as_of > now:
+        print("invalid request: --as-of cannot be in the future", file=sys.stderr)
+        return 2
+    candles = CandleRepository(engine)
+    print(_dump([overview_view(repo, candles, settings, exchange=settings.derivatives_exchange, symbol=symbol,
+                               as_of=as_of, timeframe=args.timeframe, unit=args.unit,
+                               long_short_dataset=args.long_short_dataset, funding_kind=args.funding_kind)
+                 for symbol in symbols]))
+    return 0
 
 
 if __name__ == "__main__":

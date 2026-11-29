@@ -36,6 +36,11 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   conditions, transparent attention ranking, `/scanner/*` API and CLI - see
   [docs/SCANNER.md](docs/SCANNER.md). Scores are not trading signals or profit probabilities.
 
+- **Stage 7 — Derivatives metrics** (done): public OKX funding rates, open interest, long/short
+  ratios and the liquidation stream (manual collectors, off by default), descriptive analytics, and
+  (7.5) 1h / 4h / 24h horizon changes, price vs open interest and an overview of one instrument at
+  one `as_of` - see [docs/DERIVATIVES.md](docs/DERIVATIVES.md). Not signals.
+
 No trading logic, signals, AI, news or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -423,3 +428,23 @@ disconnected, and there is no backfill. Sizes stay in contracts per instrument, 
 price is not a fill price, and coverage and gaps are shown with every result. Not a signal.
 Details: [docs/DERIVATIVES.md](docs/DERIVATIVES.md).
 
+## Derivatives: horizon analytics and overview (Stage 7.5)
+
+```bash
+curl 'http://127.0.0.1:8000/derivatives/open-interest/okx/BTC-USDT-SWAP/changes?timeframe=1H&unit=coin'
+curl 'http://127.0.0.1:8000/derivatives/long-short/okx/BTC-USDT-SWAP/changes?dataset=accounts&timeframe=1H'
+curl 'http://127.0.0.1:8000/derivatives/funding/okx/BTC-USDT-SWAP/changes?kind=settled'
+curl 'http://127.0.0.1:8000/derivatives/liquidations/okx/BTC-USDT-SWAP/windows'
+curl 'http://127.0.0.1:8000/derivatives/price-oi/okx/BTC-USDT-SWAP/changes?timeframe=1H'
+curl 'http://127.0.0.1:8000/derivatives/overview/okx/BTC-USDT-SWAP?as_of=2026-11-29T18:00:00Z'
+python -m app.derivatives overview --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --as-of 2026-11-29T18:00:00Z
+```
+
+Read-only and computed from the stored data on request (collect it first with the commands above).
+Horizons are fixed at 1h, 4h and 24h; every result is as known at `as_of` (timezone required, never
+in the future) and carries its own status, reason and coverage - nothing is interpolated or filled.
+Price is compared with open interest only on verified candle mappings (`1H`, `4H`, `1Dutc`; OKX `1D`
+is UTC+8 and UNALIGNED). The overview shows the five components side by side with no combined score;
+a failing component is reported with its error and does not affect the others. The `overview`
+command prints the same JSON as the route. Not a signal. Details:
+[docs/DERIVATIVES.md](docs/DERIVATIVES.md).
