@@ -562,3 +562,76 @@ def test_target_rule_precedence_age_first_and_a_contradictory_target_stays_inval
 def test_settled_funding_is_not_subject_to_the_estimate_target_rule():
     x = fc(settlements(["0.0004", "0.0003", "0.0002", "0.0001"]))["24h"]
     assert x.status is S.OK and x.to_funding_time == T < AS_OF
+
+
+# ------------------------------------------------------------------ behaviours that had no test (audit L2, L3)
+
+
+def test_rows_become_usable_exactly_at_their_availability_time():
+    rows = settlements(["0.0005", "0.0004", "0.0003", "0.0002", "0.0001"])  # T-32h ... T, usable from ft + 5 min
+    at = fc(rows, as_of=T + GRACE)["24h"]  # available_at == as_of: usable
+    assert at.status is S.OK and at.change.to_time == T and at.rejected == {}
+    before = fc(rows, as_of=T + GRACE - timedelta(microseconds=1))["24h"]
+    assert before.change.to_time == T - 8 * H and before.rejected == {"points_not_available": 1}
+    now = fc([est(AS_OF, "0.0002"), est(AS_OF - H, "0.0001")], "estimate")["1h"]  # observed exactly at as_of
+    assert now.status is S.OK and now.latest.age_seconds == 0 and now.rejected == {}
+
+
+def test_the_window_interval_ignores_the_start_settlements_own_interval():
+    # the start's 4 h interval describes the period BEFORE the window; inside it the settlements are 8 h apart
+    rows = [settled(T - 24 * H, "0.0004", 14400)] + [settled(T - k * 8 * H, "0.0002", 28800) for k in (2, 1, 0)]
+    x = fc(rows)["24h"]
+    c = x.coverage
+    assert x.status is S.OK and x.basis is Basis.EIGHT_HOUR_EQUIVALENT  # the two ends differ: one basis
+    assert (c["interval_seconds"], c["expected"], c["present"], c["missing"], c["fraction"]) == (28800, 4, 4, 0, 1)
+
+
+def test_settled_window_interval_is_inferred_from_stored_rows_only():
+    # documented limitation: with only the start (8 h) and the latest (4 h) stored, the grid is that of 4 h
+    c = fc([settled(T - 24 * H, "0.0004", 28800), settled(T, "0.0002", 14400)])["24h"].coverage
+    assert (c["interval_seconds"], c["expected"], c["present"], c["missing"]) == (14400, 7, 2, 5)
+    assert c["fraction"] == rounded(lambda: D(2) / 7)
+
+
+def test_a_rounded_from_end_is_flagged():
+    rows = [settled(T - 24 * H, "0.0001", 21600)] + [settled(T - k * 8 * H, "0.0004", 28800) for k in (2, 1, 0)]
+    x = fc(rows)["24h"]
+    eq_from = rounded(lambda: D("0.0001") * 28800 / 21600)  # x 4/3: not a terminating decimal
+    assert x.basis is Basis.EIGHT_HOUR_EQUIVALENT and x.rounded_endpoints == ("from",)
+    assert (x.change.from_value, x.change.to_value) == (eq_from, D("0.0004"))
+    assert x.latest.rate_8h_equivalent_rounded is False and x.as_dict()["rounded_endpoints"] == ["from"]
+
+
+def test_settled_listings_are_capped_newest_first_while_the_counts_stay_complete():
+    hourly = settlements(["0.0001"] * 25, every=1)  # T-24h ... T, 1 h funding
+    kept = [r for i, r in enumerate(hourly) if not 1 <= i <= 12]  # T-23h ... T-12h missing: 12 grid points
+    noise = [settled(T - k * H - timedelta(minutes=30), "0.0002", 3600) for k in range(12)]  # 12 off-grid rows
+    x = fc(kept + noise)["24h"]
+    c = x.coverage
+    assert x.status is S.OK
+    assert (c["interval_seconds"], c["expected"], c["present"], c["missing"], c["off_grid"]) == (3600, 25, 13, 12, 12)
+    assert c["missing_times"] == [T - (12 + k) * H for k in range(10)]
+    assert c["off_grid_times"] == [T - k * H - timedelta(minutes=30) for k in range(10)]
+
+
+def test_estimate_coverage_counts_duplicated_observations_as_ambiguous_not_as_observations():
+    base = fc(_estimates(), "estimate")["1h"]
+    dup = [est(L - timedelta(minutes=30), "0.0005"), est(L - timedelta(minutes=30), "0.0006")]
+    x = fc(_estimates() + dup, "estimate")["1h"]
+    assert x.status is S.OK and x.change == base.change and x.rejected == {"points_duplicate": 2}
+    c = x.coverage
+    assert (c["observations"], c["ambiguous"], c["max_gap_seconds"]) == (3, 1, 3600 - 60)
+
+
+def test_an_estimate_observed_exactly_at_its_own_funding_time_is_valid():
+    start = est(L - H, "0.0002", funding_time=L - H)  # observed exactly at the settlement it predicts
+    x = fc([est(L, "0.0003"), start], "estimate")["1h"]
+    assert x.status is S.OK and x.from_funding_time == L - H and x.target_relation is TargetRelation.DIFFERENT_SETTLEMENT
+    latest = fc([est(L, "0.0003", funding_time=L), est(L - H, "0.0002", funding_time=L)], "estimate")["1h"]
+    assert latest.status is S.STALE and "its target has passed" in latest.reason  # not INVALID: not before it
+
+
+def test_an_estimate_start_without_a_rate_is_missing_value():
+    x = fc([est(L, "0.0003"), est(L - H, None)], "estimate")["1h"]
+    assert x.status is S.MISSING_VALUE and "the start estimate row" in x.reason and "has no rate" in x.reason
+    assert x.change is None and x.latest is None

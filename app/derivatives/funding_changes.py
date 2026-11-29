@@ -57,12 +57,15 @@ extreme Decimals). A non-OK result carries no numbers.
 
 ``coverage`` (OK results only, report-only, never changes the status), window [start, latest]:
 * settled: the window interval I = the one known interval of every usable settlement after the start (the
-  start's own interval describes the period before the window). With one I dividing the window, coverage is
+  start's own interval describes the period before the window). I is inferred from the STORED rows only: a
+  settlement missing from storage contributes no interval, so a schedule change inside a gap is not seen and
+  the grid of I may expect more or fewer points than the true schedule had (fraction = 1 still requires every
+  grid point to be stored). With one I dividing the window, coverage is
   of the GRID latest, latest - I, ..., start (expected = span / I + 1 points): present = grid points with one
   usable settlement, ambiguous = grid points with duplicated ones, missing = expected - present - ambiguous
   (>= 0), missing_times (first 10, counted back from latest), fraction = present / expected (within 0..1),
   gaps = consecutive present grid points more than I apart; settlements BETWEEN grid points are counted in
-  off_grid / off_grid_times (newest first) and never fill a grid point (nothing is shifted). Otherwise present /
+  off_grid / off_grid_times (the first 10, newest first) and never fill a grid point (nothing is shifted). Otherwise present /
   ambiguous count every usable / duplicated settlement in the window and expected, missing, missing_times,
   off_grid, off_grid_times, fraction and gaps are None with a reason;
 * estimate: observations, ambiguous, max_gap_seconds (consecutive present observations, endpoints included);

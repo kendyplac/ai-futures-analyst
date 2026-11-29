@@ -489,3 +489,11 @@ def test_coverage_stays_bounded_and_order_independent_under_random_off_grid_nois
             assert c["fraction"] == rounded(lambda c=c: D(c["present"]) / c["expected"])
             assert not set(c["off_grid_ends"]) & grid and set(c["missing_ends"]) <= grid
     assert checked > 200
+
+
+def test_missing_listing_is_newest_first_and_capped_while_the_count_is_complete():  # audit L3
+    rows = [x for x in series(QUAD) if not AS_OF - 13 * H <= x.period_end <= AS_OF - 2 * H]  # 12 grid ends missing
+    x = ls(rows)["24h"]
+    c = x.coverage
+    assert x.status is S.OK and (c["expected"], c["present"], c["missing"]) == (25, 13, 12)
+    assert c["missing_ends"] == [AS_OF - k * H for k in range(2, 12)]

@@ -27,7 +27,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from app.derivatives.open_interest_analytics import change, missing_bars, step_statistics
+from app.derivatives.open_interest_analytics import (
+    change,
+    missing_bars,
+    step_statistics,
+)
 from app.derivatives.units import rounded
 
 SHARE_OF = {"accounts": "accounts", "top_accounts": "accounts (top 5% traders)",

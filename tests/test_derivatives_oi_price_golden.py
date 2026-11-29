@@ -8,6 +8,9 @@ is run through BOTH public entry points. Every result (``as_dict()``, in output 
 implementation at commit 4a8ac48, BEFORE the shared horizon logic was moved to ``horizon_change``.
 Any change of a status, reason, number, timestamp, field or exception changes a digest.
 
+A small hand-built set (``TARGETED``, audit L4) adds paths the seeded corpus never reaches - point-record
+buckets, a currency change at a compared end, FLAT sides - with digests generated the same way from 4a8ac48.
+
 Regenerate ONLY for an intended behaviour change of the OI analytics - never to make a refactor pass.
 No network, no database.
 """
@@ -148,11 +151,14 @@ def _run(fn) -> object:
     return [[name, result.as_dict()] for name, result in out.items()]
 
 
-def outputs(i: int) -> dict:
-    s = scenario(i)
+def _outputs(s: dict) -> dict:
     kw = {"as_of": s["as_of"], "max_age_seconds": s["max_age"], "unit": s["unit"], "horizons": s["horizons"]}
     return {"oi": _run(lambda: open_interest_changes(s["buckets"], s["period"], **kw)),
             "po": _run(lambda: price_oi_analysis(s["buckets"], s["candles"], s["period"], **kw))}
+
+
+def outputs(i: int) -> dict:
+    return _outputs(scenario(i))
 
 
 def _canon(value: object) -> str:
@@ -163,9 +169,13 @@ def _canon(value: object) -> str:
     raise TypeError(f"not canonicalisable: {type(value).__name__}")
 
 
-def digest(i: int) -> str:
-    blob = json.dumps(outputs(i), sort_keys=True, default=_canon, allow_nan=False)
+def _digest(out: dict) -> str:
+    blob = json.dumps(out, sort_keys=True, default=_canon, allow_nan=False)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def digest(i: int) -> str:
+    return _digest(outputs(i))
 
 
 EXPECTED_DIGESTS: tuple[str, ...] = (
@@ -256,3 +266,68 @@ def test_corpus_exercises_every_status_and_exception_path():
     assert statuses == {"OK", "NO_DATA", "STALE", "INSUFFICIENT_HISTORY", "MISSING_VALUE", "UNALIGNED",
                         "UNSUPPORTED", "INVALID"}
     assert {"ValueError", "TimingError"} <= raised
+
+
+# ------------------------------------------------------------------ targeted cases (audit L4)
+# The seeded corpus never builds a point-record bucket or a currency change and reaches a FLAT side (the price/OI
+# ``note``) only once. These hand-built scenarios cover those paths without touching the frozen corpus above;
+# their digests were generated the same way, from the B.1 implementation at commit 4a8ac48.
+
+
+def _clean(period: str = "1H", n: int = 25, oi=lambda k: Decimal(100 + k), close=lambda k: Decimal(1000 + 10 * k)):
+    """A complete, fresh bar series ending at AS_OF with one matching candle per bar (oldest first)."""
+    bar, tf = timedelta(seconds=BAR_SECONDS[period]), CANDLE_TF[period]
+    buckets, candles = [], []
+    for k in range(n):
+        end = AS_OF - bar * (n - 1 - k)
+        buckets.append(Bucket(end - bar, end, end, True, oi(k), oi(k), "BTC", oi(k) * 1000, "USDT"))
+        candles.append(Candle(end - tf.delta, end - MS, close(k)))
+    return {"buckets": buckets, "candles": candles, "period": period, "unit": "coin",
+            "max_age": bar.total_seconds() + 3600, "horizons": None, "as_of": AS_OF}
+
+
+def _point_record(field: str) -> dict:
+    s = _clean()
+    point = Bucket(AS_OF - 3 * H, AS_OF - 2 * H, AS_OF - 2 * H, True, Decimal(9), Decimal(9), "BTC", Decimal(9), "USDT")
+    setattr(point, field, None)  # no interval: a point record, never aligned or used
+    s["buckets"].append(point)
+    return s
+
+
+def _currency(unit: str, field: str, value: str | None, index: int) -> dict:
+    s = _clean()
+    s["unit"] = unit
+    setattr(s["buckets"][index], field, value)
+    return s
+
+
+TARGETED = (
+    lambda: _point_record("period_start"),
+    lambda: _point_record("period_end"),
+    lambda: _currency("coin", "oi_coin_ccy", "ETH", -1),  # the latest bar in another base currency
+    lambda: _currency("usd", "oi_usd_ccy", "USDC", 0),  # the 24h start in another quote currency
+    lambda: _currency("coin", "oi_coin_ccy", None, -1),  # the latest bar without a currency
+    lambda: _clean(oi=lambda k: Decimal(500)),  # OI unchanged, price rising
+    lambda: _clean(close=lambda k: Decimal(1000)),  # price unchanged, OI rising
+    lambda: _clean(oi=lambda k: Decimal(500), close=lambda k: Decimal(1000)),  # both unchanged
+    lambda: _clean("4H", 7, oi=lambda k: Decimal(500 if k in (0, 6) else 400 + k), close=lambda k: Decimal(1000 - k)),
+)
+TARGETED_DIGESTS: tuple[str, ...] = (
+    "4c2dd80a54316993", "4c2dd80a54316993", "04e9c06443bbdd4d", "14dfe8a76151c92c", "d36b49d439806dda",
+    "5f47a83484060a40", "7dd88f670b7be773", "bc143c0bd2e710f9", "801c40b99bb27e99",
+)
+
+
+def test_targeted_outputs_are_frozen():
+    assert len(TARGETED_DIGESTS) == len(TARGETED)
+    changed = [k for k, build in enumerate(TARGETED) if _digest(_outputs(build())) != TARGETED_DIGESTS[k]]
+    assert changed == [], f"B.1 OI analytics output changed for targeted cases {changed}"
+
+
+def test_targeted_cases_reach_the_corpus_blind_spots():
+    results = [r for build in TARGETED for out in _outputs(build()).values() for _, r in out]
+    reasons = [r["reason"] or "" for r in results]
+    assert sum(r["rejected"].get("buckets_not_interval", 0) for r in results) == 12  # 2 cases x 3 horizons x 2 APIs
+    assert sum("changed unit/currency" in t for t in reasons) == 8  # coin: every horizon; usd: the 24h start; x 2
+    assert sum("coin needs a currency" in t for t in reasons) == 6
+    assert sum(1 for r in results if r.get("note")) == 10  # three all-FLAT cases x 3 horizons + the 4H 24h horizon

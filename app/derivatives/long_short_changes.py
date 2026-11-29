@@ -32,7 +32,7 @@ that cannot be computed). A non-OK result carries no numbers.
 ..., start (horizon / bar + 1 grid ends = expected): present = grid ends with one usable bar; ambiguous = grid
 ends with duplicated bars; missing = expected - present - ambiguous (>= 0); missing_ends = the first 10 missing
 grid ends counted back from latest; fraction = present / expected (50 digits, within 0..1). A usable or
-duplicated bar ending BETWEEN grid points is counted in off_grid / off_grid_ends (distinct ends, newest first)
+duplicated bar ending BETWEEN grid points is counted in off_grid / off_grid_ends (the first 10 distinct ends, newest first)
 and never fills a grid point; no timestamp is rounded or shifted onto the grid. Nothing is filled.
 
 Not a signal: a ratio above 1 is not bullish, below 1 not bearish, and a change does not prove a capital flow.
