@@ -35,7 +35,12 @@ Not a signal, not a forecast, not a recommendation.
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.derivatives.alignment import HORIZONS, map_timeframe
+from app.derivatives.alignment import (
+    COMPONENTS,
+    CONTRACT_VERSION,
+    HORIZONS,
+    map_timeframe,
+)
 from app.derivatives.freshness import Metric, max_age_seconds
 from app.derivatives.funding_changes import MEANING as FUNDING_MEANING
 from app.derivatives.funding_changes import funding_changes
@@ -190,3 +195,72 @@ def price_oi_view(repo: DerivativesRepository, candles: CandleRepository, settin
                     results=results, meaning=OI_MEANING)
     out["limitations"].append(CANDLE_NOTE)
     return out
+
+
+# ------------------------------------------------------------------ Stage 7.5-C.3: overview
+
+
+OVERVIEW_MEANING = ("An overview of the derivatives analytics of one instrument as known at one as_of: each component "
+                    "is the unchanged result of its own endpoint. Components are shown side by side; no combined "
+                    "score, direction or recommendation is derived. Not a signal, not a forecast.")
+OVERVIEW_NOTE = ("Each component keeps its own status per horizon and its own limitations; a component that cannot be "
+                 "computed is reported with its error instead of being omitted, and does not affect the others.")
+COMPONENT_STATUS_NOTE = ("Component status = whether the component could be computed ('available' or 'error'), plus its "
+                         "per-horizon statuses. No component-level freshness state is derived: the price component "
+                         "has no defined component freshness, and the analytics judge freshness per horizon.")
+
+
+def _component(parameters: dict[str, Any], build: Any) -> dict[str, Any]:
+    """One component, isolated: its analytics, or its error (the same categories as its own endpoint)."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    error = None
+    try:
+        view = build()
+    except HorizonConfigError as exc:
+        error = {"status_code": 500, "category": "invalid_configuration", "message": str(exc)}
+    except ValueError as exc:
+        error = {"status_code": 422, "category": "invalid_parameter", "message": str(exc)}
+    except SQLAlchemyError as exc:
+        error = {"status_code": 503, "category": "database_error",
+                 "message": f"derivatives or candle tables unavailable ({type(exc).__name__})"}
+    if error is not None:
+        return {"outcome": "error", "parameters": parameters, "error": error, "horizon_statuses": None, "analytics": None}
+    return {"outcome": "available", "parameters": parameters, "error": None,
+            "horizon_statuses": {h: r["status"] for h, r in view["results"].items()}, "analytics": view}
+
+
+def overview_view(repo: DerivativesRepository, candles: CandleRepository, settings: Any, *, exchange: str, symbol: str,
+                  as_of: datetime, timeframe: str = "1H", unit: str = "coin", long_short_dataset: str = "accounts",
+                  funding_kind: str = "settled") -> dict[str, Any]:
+    """All five components of ONE instrument at ONE as_of, in the 7.5-A overview contract (``alignment.OVERVIEW_KEYS``).
+
+    Every component calls its own C.1 / C.2 view with the same ``as_of`` and the parameters it shares; nothing is
+    recomputed. ``timeframe`` is shared by open interest, price + OI and long/short (OKX offers the same bar sizes
+    for open interest and the contract long/short datasets); ``unit`` by open interest and price + OI."""
+    builders = {
+        "funding": ({"kind": funding_kind}, lambda: funding_changes_view(
+            repo, settings, exchange=exchange, symbol=symbol, kind=funding_kind, as_of=as_of)),
+        "open_interest": ({"timeframe": timeframe, "unit": unit}, lambda: open_interest_changes_view(
+            repo, settings, exchange=exchange, symbol=symbol, period=timeframe, as_of=as_of, unit=unit)),
+        "long_short": ({"dataset": long_short_dataset, "timeframe": timeframe}, lambda: long_short_changes_view(
+            repo, settings, exchange=exchange, symbol=symbol, dataset=long_short_dataset, period=timeframe, as_of=as_of)),
+        "liquidations": ({}, lambda: liquidation_windows_view(
+            repo, settings, exchange=exchange, symbol=symbol, as_of=as_of)),
+        "price": ({"timeframe": timeframe, "unit": unit}, lambda: price_oi_view(
+            repo, candles, settings, exchange=exchange, symbol=symbol, period=timeframe, as_of=as_of, unit=unit)),
+    }
+    components = {name: _component(*builders[name]) for name in COMPONENTS}  # fixed order: deterministic output
+    errors = [name for name, c in components.items() if c["outcome"] == "error"]
+    not_ok = {name: sorted({s for s in c["horizon_statuses"].values() if s != "OK"})
+              for name, c in components.items() if c["horizon_statuses"]}
+    return {
+        "contract_version": CONTRACT_VERSION, "exchange": exchange, "symbol": symbol, "as_of": as_of,
+        "components": components,
+        "price_alignment": map_timeframe(timeframe).as_dict(),
+        "horizons": dict(HORIZONS),
+        "data_quality": {"components_available": len(COMPONENTS) - len(errors), "components_with_errors": errors,
+                         "non_ok_statuses": {name: s for name, s in not_ok.items() if s}},
+        "limitations": [KNOWLEDGE_NOTE, THRESHOLD_NOTE, OVERVIEW_NOTE, COMPONENT_STATUS_NOTE],
+        "meaning": OVERVIEW_MEANING,
+    }

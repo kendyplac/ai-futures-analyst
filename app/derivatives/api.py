@@ -392,3 +392,37 @@ def price_oi_changes_endpoint(
     return _horizon_response(lambda: price_oi_view(
         DerivativesRepository(engine), CandleRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
         period=timeframe, as_of=as_of, unit=unit))
+
+
+@router.get("/overview/{exchange}/{symbol}")
+def overview_endpoint(
+    exchange: Annotated[Literal["okx"], Path()],
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z0-9-]{2,40}$")],
+    engine: Annotated[Engine | None, Depends(get_engine)],
+    timeframe: Annotated[str, Query(max_length=8, description="OKX bar size shared by open interest, price + OI and long/short")] = "1H",
+    unit: Literal["contracts", "coin", "usd"] = "coin",
+    long_short_dataset: Literal["accounts", "top_accounts", "top_positions"] = "accounts",
+    funding_kind: Literal["settled", "estimate"] = "settled",
+    as_of: Annotated[datetime | None, _AS_OF] = None,
+) -> Any:
+    """Overview of one instrument at ONE as_of (Stage 7.5-C.3, contract ``alignment.OVERVIEW_KEYS``): funding, open
+    interest, long/short, liquidations and price + OI, each the unchanged result of its own endpoint, each with its
+    own status and limitations. A component that cannot be computed is reported with its error. Not a signal."""
+    from app.derivatives.horizon_views import overview_view
+    from app.market_data.okx import OkxSwapAdapter
+    from app.market_data.repository import CandleRepository
+
+    symbol = symbol.upper()
+    if not _USDT_SWAP.fullmatch(symbol):
+        return _error(422, "invalid_symbol", "symbol must be an OKX USDT perpetual, e.g. BTC-USDT-SWAP")
+    if timeframe not in OkxSwapAdapter.OI_HISTORY_PERIODS:
+        return _error(422, "invalid_timeframe", f"timeframe must be an OKX bar size, one of "
+                                                f"{list(OkxSwapAdapter.OI_HISTORY_PERIODS)}")
+    as_of, err = _resolve_as_of(as_of)
+    if err is not None:
+        return err
+    if engine is None:
+        return _error(503, "database_not_configured", "No database is configured.")
+    return _horizon_response(lambda: overview_view(
+        DerivativesRepository(engine), CandleRepository(engine), get_settings(), exchange=exchange, symbol=symbol,
+        as_of=as_of, timeframe=timeframe, unit=unit, long_short_dataset=long_short_dataset, funding_kind=funding_kind))
