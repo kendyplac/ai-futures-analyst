@@ -199,7 +199,11 @@ def test_api_without_database_no_data_and_get_only(engine):
     assert paths == {"/derivatives/funding/{exchange}/{symbol}": ["get"],
                      "/derivatives/open-interest/{exchange}/{symbol}": ["get"],
                      "/derivatives/long-short/{exchange}/{symbol}": ["get"],
-                     "/derivatives/liquidations/{exchange}/{symbol}": ["get"]}
+                     "/derivatives/liquidations/{exchange}/{symbol}": ["get"],
+                     "/derivatives/open-interest/{exchange}/{symbol}/changes": ["get"],
+                     "/derivatives/long-short/{exchange}/{symbol}/changes": ["get"],
+                     "/derivatives/funding/{exchange}/{symbol}/changes": ["get"],
+                     "/derivatives/liquidations/{exchange}/{symbol}/windows": ["get"]}
 
 
 # ------------------------------------------------------------------ CLI
