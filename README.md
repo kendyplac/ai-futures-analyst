@@ -46,6 +46,11 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   categories, symbols, scores and direction (`unknown` by default) - see [docs/NEWS.md](docs/NEWS.md).
   No AI, not signals.
 
+- **Stage 9 — Macro calendar & event risk** (done): the Federal Reserve Board's own calendar and FOMC
+  target range changes (verified official sources), history with revisions, a rule-based taxonomy and
+  explainable event-risk windows and scores; direction is always `unknown` - see
+  [docs/MACRO.md](docs/MACRO.md). No AI, not signals, no price prediction.
+
 No trading logic, signals, AI or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -473,3 +478,23 @@ from fixed rules and show their evidence; direction is `unknown` unless an expli
 OKX delisting names the asset), and nothing is a price prediction or a signal. Results are as known at
 `as_of` (when this bot first saw an item). OKX announcements depend on the collector's IP region. Details,
 sources, licensing and limitations: [docs/NEWS.md](docs/NEWS.md).
+
+## Macro calendar & event risk (Stage 9)
+
+```bash
+alembic upgrade head                                   # migration 0007: macro tables
+export AFA_MACRO_ENABLED=true                          # collection is off by default
+python -m app.macro fetch                              # Fed calendar + FOMC target range changes, once
+python -m app.macro sources                            # sources, terms, health and the unavailable sources
+python -m app.macro upcoming --hours 168               # medium+ importance events in the next 7 days
+python -m app.macro risk --as-of 2026-11-30T22:00:00Z  # event risk at one instant
+curl 'http://127.0.0.1:8000/macro/events?importance=high,critical'
+curl 'http://127.0.0.1:8000/macro/risk?as_of=2026-11-30T22:00:00Z'
+```
+
+Only verified official sources are collected (the Fed's calendar.json and openmarket.htm); CPI, payrolls, GDP,
+PCE, claims and ISM have no accessible verified source here and are documented as unavailable, never scraped.
+Times are converted from US Eastern with exact DST handling; every result is as known at `as_of`. Risk windows
+(before / during / after an event, per importance, FOMC overridden) give `market_risk` and
+`crypto_volatility_risk` with every component and basis; direction is always `unknown`. `/macro/risk` is a
+versioned contract for later stages. Not a signal. Details: [docs/MACRO.md](docs/MACRO.md).

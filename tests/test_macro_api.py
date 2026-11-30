@@ -206,6 +206,23 @@ def test_dst_and_date_only_events(client):
 # ------------------------------------------------------------------ upcoming, risk, summary, sources
 
 
+def test_upcoming_includes_delayed_events_and_unanalysed_events_are_unknown(client):
+    seed_synthetic(client)
+    seed_synthetic(client, [SYNTHETIC[0], {**SYNTHETIC[1], "time": "3:00 p.m."}, *SYNTHETIC[2:]],
+                   at=SEEN + H)  # the Chair now speaks later the same day
+    body = get(client, "/macro/upcoming", as_of=iso(SEEN + 2 * H), hours=24 * 14, min_importance="high")
+    assert [(e["name"], e["status"]) for e in body["events"]] == [("FOMC Meeting", "upcoming"),
+                                                                  ("Speech - Chair Test Person", "delayed")]
+    assert "rescheduled later" in body["events"][1]["status_basis"]
+    events, _ = normalize_calendar(parse_calendar(calendar_body([row("Beige Book", "2026-11", "25", kind="Beige")]))
+                                   .entries, FED_TIMEZONE)
+    client.repo.ingest_calendar(SOURCES["fed_calendar"], events, seen_at=SEEN, unlist_min_fraction=0.0)  # no analysis
+    beige = next(e for e in get(client, "/macro/events", as_of=iso(SEEN + H))["events"] if e["name"] == "Beige Book")
+    assert (beige["status"], beige["status_basis"], beige["importance"], beige["risk"]) == (
+        "unknown", "not analysed at as_of", None, None)
+
+
+
 def test_upcoming(client):
     seed(client)
     body = get(client, "/macro/upcoming", as_of=iso(AS_OF), hours=24 * 30, min_importance="high")

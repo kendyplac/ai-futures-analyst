@@ -50,7 +50,7 @@ imported by everyone and import nothing from the app.
 | `technical_analysis` | Indicators, multi-timeframe features, market structure | `core`, `market_data` types |
 | `derivatives` | Open interest, funding, liquidations, long/short ratio | `core`, `market_data`, `database` |
 | `news` | Collect news from approved official sources, dedupe, store revisions, rule-based analysis (Stage 8) | `core`, `config`, `database`, `market_data` (HTTP building blocks, OKX adapter) |
-| `macro` | Economic calendar, event-risk windows | `core`, `database` |
+| `macro` | Collect the official macro calendar, store revisions, rule-based taxonomy, event-risk windows and scores (Stage 9) | `core`, `config`, `database`, `news` (feed fetcher), `derivatives` (run limits, API helpers), `market_data` (HTTP building blocks, single-instance lock) |
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs | `core`, `news`, `macro` |
 | `signals` | Feature aggregation, scoring, decision | all analysis modules |
 | `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
@@ -252,3 +252,21 @@ per-source failure isolation and back-off, run budget and job timeout); `views.p
 `/news/*`) and `__main__.py` (CLI, with an optional foreground loop under the existing `SingleInstanceLock`) are
 the read side. News is independent of the derivatives analytics: the Stage 7.5 overview contract is unchanged,
 and both can be read for the same `as_of`. Nothing is scheduled. Details: [docs/NEWS.md](docs/NEWS.md).
+
+## Macro calendar & event risk (Stage 9)
+
+`app/macro/` collects two verified official sources - the Federal Reserve Board's calendar JSON and the FOMC
+target range changes page - and derives event risk with deterministic rules: no AI, no signals, no price
+direction. `sources.py` is the registry (URL, poll floor, time zone, accepted content types, terms). Fetching
+reuses the Stage 8 `FeedFetcher` (conditional GET, size, redirect, rate and retry limits; an additive per-call
+`content_types` parameter) and the derivatives `RunLimits` / job timeout. `parse.py` reads the calendar (BOM,
+day lists) and the rate tables (locale-independent dates); `normalize.py` forms canonical names, stable event
+keys and exact US Eastern -> UTC times (`zoneinfo`, `tzdata`). `repository.py` stores events, revisions with
+merge semantics (calendar fields vs attached values, nothing overwritten), analyses and per-source state
+(migration 0007, additive), unlists future events a complete response no longer lists, attaches each target
+range change to its decision day, and reads point-in-time by knowledge time. `analysis.py` (taxonomy) and
+`risk.py` (windows, status, scores, aggregation; direction always `unknown`) are pure. `collector.py` runs one
+collection (disabled unless `AFA_MACRO_ENABLED=true`); `views.py`, `api.py` (read-only `/macro/*`, with the
+versioned `/macro/risk` contract for Stages 10-11) and `__main__.py` (CLI with identical JSON and an optional
+foreground loop under the existing `SingleInstanceLock`) are the read side. The Stage 7.5 overview contract and
+the derivatives analytics are unchanged. Nothing is scheduled. Details: [docs/MACRO.md](docs/MACRO.md).

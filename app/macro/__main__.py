@@ -92,7 +92,7 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("--rows", type=int, default=100)
     ev.add_argument("--offset", type=int, default=0)
     ev.add_argument("--as-of", type=_iso)
-    one = sub.add_parser("event", help="one event with its revisions, as GET /macro/events/{id}")
+    one = sub.add_parser("event", help="one event with its revisions, as GET /macro/events/{event_id}")
     one.add_argument("event_id", type=int)
     one.add_argument("--as-of", type=_iso)
     up = sub.add_parser("upcoming", help="events still ahead, as GET /macro/upcoming")

@@ -204,7 +204,10 @@ def test_csv_sources_from_the_environment(monkeypatch):
     from app.config import Settings
 
     monkeypatch.setenv("AFA_MACRO_SOURCES", "fed_calendar")
-    assert Settings(_env_file=None).macro_sources == ["fed_calendar"]
+    monkeypatch.setenv("AFA_MACRO_WINDOW_OVERRIDES", '{"FOMC Meeting": "600,60,600", "Beige Book": "5,5,5"}')
+    s = Settings(_env_file=None)
+    assert s.macro_sources == ["fed_calendar"]
+    assert s.macro_window_overrides == {"FOMC Meeting": "600,60,600", "Beige Book": "5,5,5"}
 
 
 @pytest.mark.parametrize("overrides,message", [

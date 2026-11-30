@@ -97,3 +97,15 @@ generic User-Agent `afa-news/1.0` (HTTP 200; the four feeds answered 304 to a co
 * `news_cftc_press_general.xml`, `news_cftc_press_enforcement.xml` - CFTC press-release RSS (public domain).
 Hostile inputs (XML bombs, external entities, unsafe URLs, malformed rows) and the synthetic items of the news
 tests are SYNTHETIC.
+
+## Macro sources (REAL recorded responses, Stage 9)
+
+Recorded on 2026-11-30 from the build environment with a generic User-Agent (HTTP 200; both answered 304 to a
+conditional re-request). Federal Reserve Board website content is in the public domain.
+* `macro_fed_calendar_2026.json` - `https://www.federalreserve.gov/json/calendar.json`, TRIMMED: the real response
+  (551 KB, 2620 event rows and 29 announcements) reduced to its 299 event rows dated 2026 or later, 3 of its undated
+  legacy rows and 4 announcements (those of 2019-01 and 2026-01, which hold the "2 p.m. EST" evidence for the time
+  zone). Rows are unmodified; the UTF-8 byte-order mark is kept and the JSON re-serialised;
+* `macro_fed_openmarket.htm` - `https://www.federalreserve.gov/monetarypolicy/openmarket.htm`, unmodified.
+The synthetic calendar rows and rate tables of the macro tests (`tests/macro_helpers.row`, `calendar_body`,
+`openmarket_body`) are SYNTHETIC.

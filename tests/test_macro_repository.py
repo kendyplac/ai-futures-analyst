@@ -146,6 +146,13 @@ def test_the_window_uses_the_schedule_known_at_as_of(repo):
     assert set(snap(repo, T0, countries=["US"])) == {KEY} and snap(repo, T0, countries=["EU"]) == {}
 
 
+def test_an_analysis_computed_after_as_of_is_not_visible(repo):
+    result = repo.ingest_calendar(CAL, events_from([MEETING]), seen_at=T0, unlist_min_fraction=0.5)
+    repo.save_analyses([(i, classify(e.name, e.meta)) for i, e in result.new_events], T0 + DAY)
+    assert snap(repo, T0)[KEY].analysis is None
+    assert snap(repo, T0 + DAY)[KEY].analysis.analyzed_at == T0 + DAY
+
+
 def test_query_limit_and_ids(repo):
     ingest(repo, [MEETING, MINUTES, row("Beige Book", "2026-12", "2", kind="Beige")], T0)
     with pytest.raises(QueryTooLarge):
