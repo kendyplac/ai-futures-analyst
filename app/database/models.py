@@ -1,7 +1,7 @@
 """ORM models.
 
 Infrastructure tables (Stage 2), market data (Stage 3), stream/scanner state (Stages 4, 6), the
-derivatives foundation (Stage 7.0) and news (Stage 8).
+derivatives foundation (Stage 7.0), news (Stage 8) and the macro calendar (Stage 9).
 """
 
 from datetime import UTC, datetime
@@ -420,3 +420,106 @@ class NewsSourceState(Base):
     etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     last_modified: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_items_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+# --------------------------------------------------------------------------- macro calendar (Stage 9)
+#
+# Knowledge time, as for news, is when THIS bot saw something: an event is known from first_seen_at, a revision
+# (schedule, values, listing) from its seen_at, a classification from its analyzed_at. One event per
+# event_key (country | normalised name | local date | ordinal) whatever source reported it, so sources cannot
+# create duplicates; every revision names the source that changed it.
+
+
+class MacroEvent(Base):
+    """One scheduled macro event (a release, a meeting, a speech) identified source-independently."""
+
+    __tablename__ = "macro_events"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_macro_events_key"),
+        Index("ix_macro_events_first_seen", "first_seen_at", "id"),
+        CheckConstraint("current_revision >= 1", name="revision_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)  # normalised name at first sight
+    country: Mapped[str] = mapped_column(String(8), nullable=False)
+    source: Mapped[str] = mapped_column(String(48), nullable=False)  # the source that first listed it
+    original_timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    local_date: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD in original_timezone
+    first_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    current_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_meta: Mapped[dict] = mapped_column(JSON, nullable=False)  # e.g. the source's event type, at first sight
+
+
+class MacroEventRevision(Base):
+    """One version of an event's schedule, listing and values. A change adds a revision; nothing is overwritten."""
+
+    __tablename__ = "macro_event_revisions"
+    __table_args__ = (
+        UniqueConstraint("event_id", "revision", name="uq_macro_event_revisions_key"),
+        Index("ix_macro_event_revisions_seen", "event_id", "seen_at"),
+        Index("ix_macro_event_revisions_scheduled", "scheduled_at"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    event_id: Mapped[int] = mapped_column(_ID, ForeignKey("macro_events.id"), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    changed_by: Mapped[str] = mapped_column(String(48), nullable=False)  # source of this revision
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    location: Mapped[str] = mapped_column(Text, nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)  # UTC (local midnight if no time)
+    scheduled_local: Mapped[str] = mapped_column(String(32), nullable=False)  # ISO local time with offset
+    time_known: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    listed: Mapped[bool] = mapped_column(Boolean, nullable=False)  # False: no longer listed before it took place
+    source_status: Mapped[str | None] = mapped_column(String(16), nullable=True)  # "cancelled" / "postponed" text
+    forecast: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    previous: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actual: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    unit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    change_bp: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    values_source: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class MacroEventAnalysis(Base):
+    """The deterministic classification of one event under one rules version (category, importance, relevance)."""
+
+    __tablename__ = "macro_event_analyses"
+    __table_args__ = (
+        UniqueConstraint("event_id", "rules_version", name="uq_macro_event_analyses_key"),
+        Index("ix_macro_event_analyses_category", "category"),
+        CheckConstraint("importance IN ('low', 'medium', 'high', 'critical')", name="importance_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    event_id: Mapped[int] = mapped_column(_ID, ForeignKey("macro_events.id"), nullable=False)
+    rules_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    analyzed_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    canonical_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    importance: Mapped[str] = mapped_column(String(16), nullable=False)
+    btc_relevance: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    evidence: Mapped[list] = mapped_column(JSON, nullable=False)
+
+
+class MacroSourceState(Base):
+    """Collection state of one macro source: conditional-GET validators, last outcome, failures and back-off."""
+
+    __tablename__ = "macro_source_state"
+
+    source: Mapped[str] = mapped_column(String(48), primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False)
+    backoff_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_items_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+

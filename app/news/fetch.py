@@ -125,7 +125,10 @@ class FeedFetcher:
                     chunks.append(chunk)
             return response, b"".join(chunks)
 
-    def get(self, url: str, *, etag: str | None = None, last_modified: str | None = None) -> FetchResult:
+    def get(self, url: str, *, etag: str | None = None, last_modified: str | None = None,
+            content_types: tuple[str, ...] = XML_CONTENT_TYPES) -> FetchResult:
+        """One GET with the rules above; ``content_types``: accepted content-type fragments (default: XML feeds;
+        the Stage 9 macro collector passes its sources' own, e.g. ("json",))."""
         host = urlsplit(url).hostname or ""
         headers = {}
         if etag:
@@ -148,7 +151,7 @@ class FeedFetcher:
                 if last_error is None:
                     if response.status_code == 200:
                         ctype = response.headers.get("content-type", "").lower()
-                        if not any(t in ctype for t in XML_CONTENT_TYPES):
+                        if not any(t in ctype for t in content_types):
                             raise FetchError(FailureCategory.MALFORMED_RESPONSE,
                                              f"unexpected content type {ctype[:40]!r}", http_status=200)
                     raise_if_cancelled()

@@ -175,6 +175,32 @@ class Settings(BaseSettings):
     # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
     news_retention_days: int = 0
 
+    # --- Macro calendar (Stage 9): verified official sources only (no keys); manual collection. ---
+    macro_enabled: bool = False  # gates collection only (fetch / run); reads always work
+    macro_sources: Annotated[list[str], NoDecode] = ["fed_calendar", "fed_rate_decisions"]  # app.macro.sources
+    macro_user_agent: str = "afa-macro/1.0"  # generic on purpose: no personal or contact data
+    macro_request_timeout_seconds: float = 15.0
+    macro_max_response_bytes: int = 5_000_000  # the Fed calendar is ~0.55 MB
+    macro_requests_per_minute_per_host: int = 6
+    macro_min_poll_seconds: int = 3600  # minimum time between two fetches of one source
+    macro_max_retries: int = 2
+    macro_request_budget_per_run: int = 10
+    macro_job_timeout_seconds: float = 120.0
+    macro_max_consecutive_failures: int = 3
+    macro_failure_backoff_seconds: int = 3600
+    # A scheduled event missing from a successful fetch is marked "no longer listed" only if the fetch still lists
+    # at least this share of the previously listed upcoming events (protects against a truncated response).
+    macro_unlist_min_fraction: float = 0.5
+    # Risk windows, minutes "before,during,after" the scheduled time, per importance; overrides per canonical name.
+    macro_window_critical: str = "240,60,240"
+    macro_window_high: str = "120,30,180"
+    macro_window_medium: str = "60,15,60"
+    macro_window_low: str = "15,5,15"
+    macro_window_overrides: dict[str, str] = {"FOMC Meeting": "1440,120,720"}
+    macro_max_query_items: int = 20000
+    # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
+    macro_retention_days: int = 0
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -186,7 +212,7 @@ class Settings(BaseSettings):
         "market_symbols", "okx_symbols", "market_timeframes",
         "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
         "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols",
-        "derivatives_long_short_symbols", "news_sources", mode="before",
+        "derivatives_long_short_symbols", "news_sources", "macro_sources", mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -375,10 +401,48 @@ class Settings(BaseSettings):
                 checks.append((False, f"symbols do not match the {self.scanner_exchange} perpetual format: {bad[:5]}"))
         checks.extend(self._derivatives_checks(SYMBOL_PATTERNS.get(self.derivatives_exchange)))
         checks.extend(self._news_checks())
+        checks.extend(self._macro_checks())
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
         return self
+
+    def _macro_checks(self) -> list[tuple[bool, str]]:
+        # local imports: plain data modules that do not import the config
+        from app.macro.risk import parse_window
+        from app.macro.sources import SOURCES as MACRO_SOURCES
+
+        unknown = [s for s in self.macro_sources if s not in MACRO_SOURCES]
+        finite = all(math.isfinite(x) for x in (self.macro_request_timeout_seconds, self.macro_job_timeout_seconds,
+                                                self.macro_unlist_min_fraction))
+        windows_ok = True
+        for text in (self.macro_window_critical, self.macro_window_high, self.macro_window_medium,
+                     self.macro_window_low, *self.macro_window_overrides.values()):
+            try:
+                parse_window(text)
+            except ValueError:
+                windows_ok = False
+        agent = self.macro_user_agent
+        return [
+            (not unknown, f"macro_sources has unknown ids {unknown[:5]}; known: {sorted(MACRO_SOURCES)}"),
+            (len(set(self.macro_sources)) == len(self.macro_sources), "macro_sources lists a source twice"),
+            (bool(agent) and len(agent) <= 120 and agent.isprintable() and "@" not in agent,
+             "macro_user_agent must be 1..120 printable characters without an e-mail address"),
+            (finite and 1 <= self.macro_request_timeout_seconds <= 120, "macro_request_timeout_seconds must be 1..120"),
+            (100_000 <= self.macro_max_response_bytes <= 50_000_000, "macro_max_response_bytes must be 100000..50000000"),
+            (1 <= self.macro_requests_per_minute_per_host <= 60, "macro_requests_per_minute_per_host must be 1..60"),
+            (300 <= self.macro_min_poll_seconds <= 86400, "macro_min_poll_seconds must be 300..86400"),
+            (0 <= self.macro_max_retries <= 5, "macro_max_retries must be 0..5"),
+            (1 <= self.macro_request_budget_per_run <= 100, "macro_request_budget_per_run must be 1..100"),
+            (finite and 10 <= self.macro_job_timeout_seconds <= 3600, "macro_job_timeout_seconds must be 10..3600"),
+            (1 <= self.macro_max_consecutive_failures <= 100, "macro_max_consecutive_failures must be 1..100"),
+            (60 <= self.macro_failure_backoff_seconds <= 86400, "macro_failure_backoff_seconds must be 60..86400"),
+            (finite and 0.0 <= self.macro_unlist_min_fraction <= 1.0, "macro_unlist_min_fraction must be 0..1"),
+            (windows_ok, "macro risk windows must be 'before,during,after' minutes, each 0..10080, during >= 1"),
+            (100 <= self.macro_max_query_items <= 200_000, "macro_max_query_items must be 100..200000"),
+            (self.macro_retention_days == 0,
+             "macro_retention_days is reserved (no deletion is implemented); only 0 is accepted"),
+        ]
 
     def _news_checks(self) -> list[tuple[bool, str]]:
         # local import: the registry is plain data and does not import the config
