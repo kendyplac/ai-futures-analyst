@@ -315,6 +315,24 @@ class MacroRepository:
         out.sort(key=lambda s: (s.revision.scheduled_at, s.event.id))
         return out
 
+    def coverage(self, as_of: datetime) -> dict[str, Any]:
+        """What the calendar held at ``as_of``: events known, the first sighting, the latest change seen and the
+        latest scheduled time among listed events (by their revision current at ``as_of``)."""
+        latest = (select(MacroEventRevision.event_id, func.max(MacroEventRevision.revision).label("rev"))
+                  .where(MacroEventRevision.seen_at <= as_of).group_by(MacroEventRevision.event_id).subquery())
+        with self._sessions() as session:
+            known, first = session.execute(select(func.count(MacroEvent.id), func.min(MacroEvent.first_seen_at))
+                                           .where(MacroEvent.first_seen_at <= as_of)).one()
+            last_change = session.scalar(select(func.max(MacroEventRevision.seen_at))
+                                         .where(MacroEventRevision.seen_at <= as_of))
+            horizon = session.scalar(
+                select(func.max(MacroEventRevision.scheduled_at))
+                .join(latest, and_(latest.c.event_id == MacroEventRevision.event_id,
+                                   latest.c.rev == MacroEventRevision.revision))
+                .where(MacroEventRevision.listed.is_(True)))
+        return {"events_known": known or 0, "first_seen_at": first, "latest_change_seen_at": last_change,
+                "horizon_end": horizon}
+
     def counts(self) -> dict[str, int]:
         with self._sessions() as session:
             return {model.__tablename__: session.scalar(select(func.count()).select_from(model)) or 0

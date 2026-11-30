@@ -212,8 +212,7 @@ def aggregate(assessed: list[tuple[dict[str, Any], dict[str, Any]]], *, top: int
         return {"score": score, "level": level(score),
                 "basis": ("maximum over market-wide events in a risk window" if only_market_wide
                           else "maximum over all events in a risk window"),
-                "contributors": [{**ev, key: s, "phase": a["phase"], "status": a["status"]}
-                                 for s, ev, a in rows[:top]]}
+                "contributors": [{**ev, key: s, "phase": a["phase"]} for s, ev, a in rows[:top]]}
 
     return {"market_wide_risk": measure("market_risk", True),
             "crypto_volatility_risk": measure("crypto_volatility_risk", False),
