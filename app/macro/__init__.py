@@ -6,6 +6,6 @@ signals, no price prediction.
   Eastern -> UTC conversion (DST-exact);
 * repository.py - events, revisions (nothing overwritten), analyses and source state, point-in-time reads;
 * analysis.py - taxonomy: category, importance, BTC relevance and market-wide flag with stated rules (versioned);
-* risk.py - event risk windows (importance defaults and per-event overrides);
+* risk.py - event risk windows, status and explainable risk scores; direction is always ``unknown``;
 * collector.py - one collection run (disabled unless AFA_MACRO_ENABLED=true; nothing is scheduled).
 """
