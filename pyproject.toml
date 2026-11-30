@@ -14,6 +14,7 @@ dependencies = [
     "websockets>=14",
     "defusedxml>=0.7",
     "tzdata>=2024.1",
+    "anthropic>=2.15,<3",
 ]
 
 [project.optional-dependencies]

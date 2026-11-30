@@ -201,6 +201,32 @@ class Settings(BaseSettings):
     # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
     macro_retention_days: int = 0
 
+    # --- AI analyst (Stage 10): LLM news classification and commentary; analysis only, no trading authority. ---
+    ai_enabled: bool = False  # gates every model request (classify-news / commentary); reads and --dry-run always work
+    ai_provider: Literal["anthropic"] = "anthropic"
+    # Optional: without it the Anthropic SDK resolves its own credentials (ANTHROPIC_API_KEY, ...). Never logged.
+    ai_api_key: SecretStr | None = None
+    ai_model: str = "claude-opus-5-5"
+    ai_effort_news: str = "low"  # classification: low effort is the documented fit
+    ai_effort_commentary: str = "medium"
+    ai_max_output_tokens_news: int = 4000
+    ai_max_output_tokens_commentary: int = 12000
+    ai_request_timeout_seconds: float = 120.0
+    ai_max_retries: int = 2  # the SDK's own retries (429 / 5xx / connection errors)
+    ai_refusal_fallback: bool = True  # server-side fallback model when the requested model declines
+    ai_max_input_chars: int = 60000  # a larger request is refused (never truncated)
+    ai_max_requests_per_run: int = 20
+    ai_daily_token_budget: int = 2_000_000  # all tokens of all requests in the last 24 h (rolling)
+    ai_daily_cost_budget_usd: float = 10.0  # estimated, last 24 h (rolling)
+    ai_price_input_usd_per_mtok: float | None = None  # only for a model missing from the price table
+    ai_price_output_usd_per_mtok: float | None = None
+    ai_news_max_items_per_run: int = 20
+    ai_news_max_age_hours: int = 72  # only revisions first seen this recently are classified
+    ai_commentary_max_as_of_age_seconds: int = 21600  # no commentary for older as_of (model knowledge look-ahead)
+    ai_max_query_items: int = 20000
+    # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
+    ai_retention_days: int = 0
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -402,10 +428,46 @@ class Settings(BaseSettings):
         checks.extend(self._derivatives_checks(SYMBOL_PATTERNS.get(self.derivatives_exchange)))
         checks.extend(self._news_checks())
         checks.extend(self._macro_checks())
+        checks.extend(self._ai_checks())
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
         return self
+
+    def _ai_checks(self) -> list[tuple[bool, str]]:
+        # local import: a plain data module that does not import the config
+        from app.ai_analyst.pricing import PRICES_USD_PER_MTOK
+
+        efforts = ("low", "medium", "high", "xhigh", "max")
+        prices = (self.ai_price_input_usd_per_mtok, self.ai_price_output_usd_per_mtok)
+        given = [p for p in prices if p is not None]
+        prices_ok = (len(given) in (0, 2) and all(math.isfinite(p) and 0 < p <= 1000 for p in given))
+        floats = (self.ai_request_timeout_seconds, self.ai_daily_cost_budget_usd)
+        finite = all(math.isfinite(x) for x in floats)
+        return [
+            (bool(re.fullmatch(r"[a-z0-9][a-z0-9.\-]{2,63}", self.ai_model)),
+             "ai_model must be a model id such as claude-opus-5-5"),
+            (self.ai_model in PRICES_USD_PER_MTOK or len(given) == 2,
+             f"ai_model {self.ai_model!r} has no list price: set ai_price_input_usd_per_mtok and "
+             "ai_price_output_usd_per_mtok"),
+            (prices_ok, "ai_price_*_usd_per_mtok must both be set (0 < price <= 1000) or both be empty"),
+            (self.ai_effort_news in efforts and self.ai_effort_commentary in efforts,
+             f"ai_effort_news / ai_effort_commentary must be one of {list(efforts)}"),
+            (256 <= self.ai_max_output_tokens_news <= 16000 and 256 <= self.ai_max_output_tokens_commentary <= 16000,
+             "ai_max_output_tokens_* must be 256..16000"),
+            (finite and 5 <= self.ai_request_timeout_seconds <= 600, "ai_request_timeout_seconds must be 5..600"),
+            (0 <= self.ai_max_retries <= 5, "ai_max_retries must be 0..5"),
+            (1000 <= self.ai_max_input_chars <= 400_000, "ai_max_input_chars must be 1000..400000"),
+            (1 <= self.ai_max_requests_per_run <= 200, "ai_max_requests_per_run must be 1..200"),
+            (1000 <= self.ai_daily_token_budget <= 100_000_000, "ai_daily_token_budget must be 1000..100000000"),
+            (finite and 0 < self.ai_daily_cost_budget_usd <= 10_000, "ai_daily_cost_budget_usd must be > 0 and <= 10000"),
+            (1 <= self.ai_news_max_items_per_run <= 200, "ai_news_max_items_per_run must be 1..200"),
+            (1 <= self.ai_news_max_age_hours <= 720, "ai_news_max_age_hours must be 1..720"),
+            (0 <= self.ai_commentary_max_as_of_age_seconds <= 604_800,
+             "ai_commentary_max_as_of_age_seconds must be 0..604800"),
+            (100 <= self.ai_max_query_items <= 200_000, "ai_max_query_items must be 100..200000"),
+            (self.ai_retention_days == 0, "ai_retention_days is reserved (no deletion is implemented); only 0 is accepted"),
+        ]
 
     def _macro_checks(self) -> list[tuple[bool, str]]:
         # local imports: plain data modules that do not import the config
@@ -571,6 +633,8 @@ class Settings(BaseSettings):
             "stream_embedded": self.stream_embedded,
             "scanner_enabled": self.scanner_enabled,
             "market_timeframes": ",".join(self.market_timeframes),
+            "ai_enabled": self.ai_enabled,
+            "ai_api_key_configured": self.ai_api_key is not None,
         }
 
 

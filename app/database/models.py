@@ -1,7 +1,7 @@
 """ORM models.
 
 Infrastructure tables (Stage 2), market data (Stage 3), stream/scanner state (Stages 4, 6), the
-derivatives foundation (Stage 7.0), news (Stage 8) and the macro calendar (Stage 9).
+derivatives foundation (Stage 7.0), news (Stage 8), the macro calendar (Stage 9) and the AI analyst (Stage 10).
 """
 
 from datetime import UTC, datetime
@@ -523,3 +523,97 @@ class MacroSourceState(Base):
     last_modified: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_items_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
+
+# ------------------------------------------------------------------ AI analyst (Stage 10)
+class AiRun(Base):
+    """One request to the language model (an attempt that reached the provider or failed on the way): what was
+    asked (kind, model, prompt version, input hash and size), what came back (status, served model, stop reason)
+    and what it cost (tokens, estimated cost in micro-USD). The basis of the daily budgets."""
+
+    __tablename__ = "ai_runs"
+    __table_args__ = (
+        Index("ix_ai_runs_started", "started_at"),
+        Index("ix_ai_runs_kind_started", "kind", "started_at"),
+        CheckConstraint("kind IN ('news_classification', 'commentary')", name="kind_valid"),
+        CheckConstraint("status IN ('ok', 'invalid_output', 'rejected', 'refused', 'truncated', 'api_error')",
+                        name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    subject: Mapped[str] = mapped_column(String(120), nullable=False)  # "news_revision:123", "okx:BTC-USDT-SWAP"
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_requested: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_served: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    error_category: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    refusal_category: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    fallback_used: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)  # null: the provider reported none
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cache_creation_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cache_read_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost_micro_usd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cost_basis: Mapped[str | None] = mapped_column(String(160), nullable=True)
+
+
+class AiNewsClassification(Base):
+    """The validated LLM classification of one news revision (Stage 8), known from ``created_at``. Rejected or
+    failed outputs are not stored here (their run says why)."""
+
+    __tablename__ = "ai_news_classifications"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "prompt_version", "model", name="uq_ai_news_classifications_key"),
+        Index("ix_ai_news_classifications_created", "created_at", "id"),
+        CheckConstraint("status IN ('valid', 'partial')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("ai_runs.id"), nullable=False)
+    item_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_items.id"), nullable=False)
+    revision_id: Mapped[int] = mapped_column(_ID, ForeignKey("news_item_revisions.id"), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    importance: Mapped[str] = mapped_column(String(16), nullable=False)
+    market_wide: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    confidence: Mapped[str] = mapped_column(String(8), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    assets: Mapped[list] = mapped_column(JSON, nullable=False)
+    violations: Mapped[list] = mapped_column(JSON, nullable=False)
+
+
+class AiCommentary(Base):
+    """Validated LLM commentary on one instrument from the point-in-time inputs at ``input_as_of``, known from
+    ``created_at``. The exact inputs are stored with it."""
+
+    __tablename__ = "ai_commentaries"
+    __table_args__ = (
+        Index("ix_ai_commentaries_symbol_created", "exchange", "symbol", "created_at", "id"),
+        CheckConstraint("status IN ('valid', 'partial')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("ai_runs.id"), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    input_as_of: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    output: Mapped[dict] = mapped_column(JSON, nullable=False)
+    violations: Mapped[list] = mapped_column(JSON, nullable=False)
+    system_data_gaps: Mapped[list] = mapped_column(JSON, nullable=False)
