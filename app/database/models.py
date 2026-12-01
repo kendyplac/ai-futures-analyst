@@ -1,7 +1,7 @@
 """ORM models.
 
 Infrastructure tables (Stage 2), market data (Stage 3), stream/scanner state (Stages 4, 6), the
-derivatives foundation (Stage 7.0), news (Stage 8), the macro calendar (Stage 9) and the AI analyst (Stage 10).
+derivatives foundation (Stage 7.0), news (Stage 8), the macro calendar (Stage 9), the AI analyst (Stage 10) and signals (Stage 11).
 """
 
 from datetime import UTC, datetime
@@ -617,3 +617,34 @@ class AiCommentary(Base):
     output: Mapped[dict] = mapped_column(JSON, nullable=False)
     violations: Mapped[list] = mapped_column(JSON, nullable=False)
     system_data_gaps: Mapped[list] = mapped_column(JSON, nullable=False)
+
+
+# ------------------------------------------------------------------ signals (Stage 11)
+class Signal(Base):
+    """One explainable LONG / SHORT / NO TRADE reading of one instrument at ``as_of``, computed at ``created_at``.
+    Immutable: the exact input snapshot, the parameters and the rules version it was computed with are stored with
+    it, so it can be re-computed and verified; later rule changes never alter it. Analysis only."""
+
+    __tablename__ = "signals"
+    __table_args__ = (
+        Index("ix_signals_instrument_as_of", "exchange", "symbol", "timeframe", "as_of", "id"),
+        Index("ix_signals_created", "created_at", "id"),
+        CheckConstraint("decision IN ('LONG', 'SHORT', 'NO_TRADE')", name="decision_valid"),
+        CheckConstraint("score IS NULL OR (score >= -100 AND score <= 100)", name="score_range"),
+        CheckConstraint("quality >= 0 AND quality <= 100", name="quality_range"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    rules_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    score: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)  # null: no directional input
+    quality: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    inputs: Mapped[dict] = mapped_column(JSON, nullable=False)
+    params: Mapped[dict] = mapped_column(JSON, nullable=False)
+    result: Mapped[dict] = mapped_column(JSON, nullable=False)

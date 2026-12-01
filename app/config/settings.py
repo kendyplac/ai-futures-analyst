@@ -227,6 +227,26 @@ class Settings(BaseSettings):
     # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
     ai_retention_days: int = 0
 
+    # --- Signals (Stage 11): explainable rule-based LONG / SHORT / NO TRADE; analysis only, nothing is traded. ---
+    # Thresholds of the scoring rules (app.signals.scoring); they are stored with every signal.
+    signal_min_abs_score: int = 40  # |score| (-100..100, after cautions) needed for LONG / SHORT
+    signal_min_agreement: float = 0.67  # share of directional strength agreeing with the direction
+    signal_min_coverage: float = 0.75  # share of directional weight that must be available
+    signal_min_quality: int = 60  # round(100 x coverage x agreement)
+    signal_conflict_min: float = 0.5  # a component at least this strong against the direction blocks it
+    signal_required_components: Annotated[list[str], NoDecode] = ["technical", "derivatives"]
+    signal_require_macro_coverage: bool = True  # unknown event risk blocks LONG / SHORT
+    signal_macro_block_level: str = "high"  # event risk at or above this level blocks LONG / SHORT
+    signal_funding_crowded_8h: float = 0.0005  # |funding per 8 h| marking the paying side as crowded
+    signal_long_share_crowded: float = 0.80  # long share of accounts (or 1 - it) marking crowding
+    signal_news_strength_full: float = 100.0  # summed news item weight at which news counts fully
+    signal_news_hours: int = 24
+    signal_news_coverage_hours: int = 48  # news counts only if some item was first seen this recently
+    signal_max_symbols_per_run: int = 50
+    signal_max_query_items: int = 20000
+    # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
+    signal_retention_days: int = 0
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -238,7 +258,8 @@ class Settings(BaseSettings):
         "market_symbols", "okx_symbols", "market_timeframes",
         "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
         "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols",
-        "derivatives_long_short_symbols", "news_sources", "macro_sources", mode="before",
+        "derivatives_long_short_symbols", "news_sources", "macro_sources", "signal_required_components",
+        mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -429,10 +450,38 @@ class Settings(BaseSettings):
         checks.extend(self._news_checks())
         checks.extend(self._macro_checks())
         checks.extend(self._ai_checks())
+        checks.extend(self._signal_checks())
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
         return self
+
+    def _signal_checks(self) -> list[tuple[bool, str]]:
+        allowed = ("technical", "derivatives", "news", "macro")
+        floats = (self.signal_min_agreement, self.signal_min_coverage, self.signal_conflict_min,
+                  self.signal_funding_crowded_8h, self.signal_long_share_crowded, self.signal_news_strength_full)
+        finite = all(math.isfinite(x) for x in floats)
+        req = self.signal_required_components
+        return [
+            (1 <= self.signal_min_abs_score <= 100, "signal_min_abs_score must be 1..100"),
+            (finite and 0 < self.signal_min_agreement <= 1, "signal_min_agreement must be > 0 and <= 1"),
+            (finite and 0 < self.signal_min_coverage <= 1, "signal_min_coverage must be > 0 and <= 1"),
+            (0 <= self.signal_min_quality <= 100, "signal_min_quality must be 0..100"),
+            (finite and 0 < self.signal_conflict_min <= 1, "signal_conflict_min must be > 0 and <= 1"),
+            (bool(req) and all(c in allowed for c in req) and len(set(req)) == len(req) and "technical" in req,
+             f"signal_required_components must be distinct values of {list(allowed)} and include technical"),
+            (self.signal_macro_block_level in ("elevated", "high", "critical"),
+             "signal_macro_block_level must be elevated, high or critical"),
+            (finite and 0 < self.signal_funding_crowded_8h <= 0.01, "signal_funding_crowded_8h must be > 0 and <= 0.01"),
+            (finite and 0.5 < self.signal_long_share_crowded < 1, "signal_long_share_crowded must be > 0.5 and < 1"),
+            (finite and 1 <= self.signal_news_strength_full <= 10_000, "signal_news_strength_full must be 1..10000"),
+            (1 <= self.signal_news_hours <= 168, "signal_news_hours must be 1..168"),
+            (1 <= self.signal_news_coverage_hours <= 720, "signal_news_coverage_hours must be 1..720"),
+            (1 <= self.signal_max_symbols_per_run <= 200, "signal_max_symbols_per_run must be 1..200"),
+            (100 <= self.signal_max_query_items <= 200_000, "signal_max_query_items must be 100..200000"),
+            (self.signal_retention_days == 0,
+             "signal_retention_days is reserved (no deletion is implemented); only 0 is accepted"),
+        ]
 
     def _ai_checks(self) -> list[tuple[bool, str]]:
         # local import: a plain data module that does not import the config
