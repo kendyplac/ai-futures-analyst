@@ -66,8 +66,11 @@ def parameters(settings: Any, cfg: Any) -> tuple[dict[str, Any], Any]:
     return signal, risk
 
 
-def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timeframe: str, at: datetime,
-                    signal_params: Any, risk_params: Any) -> dict[str, Any]:
+def evaluate(engine: Any, settings: Any, *, symbol: str, timeframe: str, at: datetime, signal_params: Any,
+             risk_params: Any, ai_mode: str = "disabled", tick_size: str | None = None) -> dict[str, Any]:
+    """One point-in-time evaluation with the PRODUCTION readers and engines (also used by the Stage 14 forward
+    test): the signal inputs and result, the risk inputs and assessment, and the levels (the counterfactual
+    "shadow" levels for a NO TRADE signal with a raw direction)."""
     from app.database.models import Signal
     from app.risk.engine import assess
     from app.risk.inputs import gather as risk_gather
@@ -76,22 +79,31 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
     from app.signals.service import input_hash
 
     inputs = gather(engine, settings, exchange="okx", symbol=symbol, timeframe=timeframe, as_of=at)
-    if cfg.ai_mode == "disabled":
+    if ai_mode == "disabled":
         inputs["ai"] = dict(AI_DISABLED)
     result = score_for(timeframe, inputs, signal_params)
     signal = Signal(id=None, exchange="okx", symbol=symbol, timeframe=timeframe, as_of=at, created_at=at,
                     rules_version=result["rules_version"], decision=result["decision"], score=result["score"],
                     quality=result["quality"], input_hash=input_hash(inputs), inputs=inputs,
                     params=signal_params.as_dict(), result=result)  # transient: never added to a session
-    tick = (cfg.instruments.get(symbol) or {}).get("tick_size")
     risk_inputs = risk_gather(engine, settings, signal=signal, as_of=at, account=None,
-                              instrument={"tick_size": tick} if tick else None)
+                              instrument={"tick_size": tick_size} if tick_size else None)
     assessment = exact_json(assess(risk_inputs, risk_params))
     levels = assessment
     if result["decision"] == "NO_TRADE" and result.get("direction") in ("up", "down"):
         shadow = copy.deepcopy(risk_inputs)
         shadow["signal"]["decision"] = "LONG" if result["direction"] == "up" else "SHORT"
         levels = exact_json(assess(shadow, risk_params))
+    return {"inputs": inputs, "result": result, "signal_input_hash": signal.input_hash, "risk_inputs": risk_inputs,
+            "assessment": assessment, "levels": levels}
+
+
+def decision_record(ev: dict[str, Any], *, symbol: str, timeframe: str, at: datetime) -> dict[str, Any]:
+    """The compact decision record stored by backtests (and embedded in forward decisions)."""
+    from app.signals.service import input_hash
+
+    inputs, result, risk_inputs = ev["inputs"], ev["result"], ev["risk_inputs"]
+    assessment, levels = ev["assessment"], ev["levels"]
     tech = inputs.get("technical") or {}
     primary = tech.get("primary") or {}
     higher = tech.get("higher") or (tech.get("context") or {}).get({"5m": "15m", "15m": "1h"}.get(timeframe, "")) or {}
@@ -107,7 +119,7 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
                    "direction": result.get("direction"), "score": result["score"], "raw_score": result.get("raw_score"),
                    "quality": result["quality"], "coverage": result.get("coverage"),
                    "reasons": [x["rule"] for x in result.get("no_trade_reasons") or []],
-                   "cautions": [x["rule"] for x in result.get("cautions") or []], "input_hash": signal.input_hash,
+                   "cautions": [x["rule"] for x in result.get("cautions") or []], "input_hash": ev["signal_input_hash"],
                    "components": {k: v.get("status") for k, v in (result.get("components") or {}).items()},
                    "component_scores": {k: v.get("score") for k, v in (result.get("components") or {}).items()},
                    "regime": (primary.get("trend") or {}).get("classification"),
@@ -129,6 +141,14 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
                    "best_reward_risk_after_fees": max(t["reward_risk_after_fees"] for t in levels["take_profits"]),
                    "block_reasons": levels["block_reasons"]} if valid_levels else None,
     }
+
+
+def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timeframe: str, at: datetime,
+                    signal_params: Any, risk_params: Any) -> dict[str, Any]:
+    ev = evaluate(engine, settings, symbol=symbol, timeframe=timeframe, at=at, signal_params=signal_params,
+                  risk_params=risk_params, ai_mode=cfg.ai_mode,
+                  tick_size=(cfg.instruments.get(symbol) or {}).get("tick_size"))
+    return decision_record(ev, symbol=symbol, timeframe=timeframe, at=at)
 
 
 def replay(engine: Any, settings: Any, cfg: Any, *, progress: Callable[[int, int], None] | None = None,
@@ -163,5 +183,5 @@ def bar_end(timeframe: str, at: datetime) -> datetime:
     return at + TF[timeframe].delta
 
 
-__all__ = ["AI_DISABLED", "bar_end", "decision_times", "parameter_record", "parameters", "replay",
-           "replay_decision"]
+__all__ = ["AI_DISABLED", "bar_end", "decision_record", "decision_times", "evaluate", "parameter_record", "parameters",
+           "replay", "replay_decision"]
