@@ -55,6 +55,7 @@ imported by everyone and import nothing from the app.
 | `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11); experimental 5m / 15m rules with multi-timeframe context (Stage 12) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
 | `risk` | Deterministic risk assessment of stored signals: stop, targets, reward/risk after fees, vetoes, position size from explicit account inputs within caps (Stage 12.5) | `core`, `config`, `database`, `signals` (repository, verification, input readers, timeframe names), `technical_analysis`, `market_data` (candle repository), `derivatives` (API helpers) |
 | `backtesting` | Point-in-time replay of the production signal and risk engines, trade simulation with assumed costs, portfolio accounting, metrics with uncertainty, chronological splits, rule analysis, stored verifiable runs (Stage 13) | `config`, `database`, `signals` (readers, rules), `risk` (readers, engine, sizing), `market_data` (candle repository), `derivatives` (funding history, API helpers) |
+| `research` | Coverage and quality of stored history, 4H open-interest derivation check, planned resumable collection on the existing collectors, factor analysis and pre-registered filter experiments on stored backtest runs (Stage 13.5) | `config`, `database`, `market_data`, `derivatives` (collectors, repository), `backtesting` (stored runs), `signals` (symbol validation) |
 | `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
 | `telegram` | Notifications and commands | `signals`, `paper_trading`, `monitoring` |
 | `dashboard` | Read-only web UI/API over stored data | `database`, `monitoring` |
@@ -366,3 +367,24 @@ Stages 11 / 12 and the signal endpoints are unchanged. Details: [docs/RISK.md](d
   progress and stop safely) are the read side.
 
 Details: [docs/BACKTESTING.md](docs/BACKTESTING.md).
+
+## Data collection & strategy research (Stage 13.5)
+
+`app/research/` adds no new data source and no second implementation of anything. Its modules:
+
+* `coverage.py` reads what is stored and reports spans, missing bars, gaps, outliers, provisional rows, sources and
+  publication lags per symbol, timeframe and source.
+* `oi_aggregation.py` derives 4H open interest from 1H observations (stock semantics, last observation at the exact
+  boundary, point in time) and compares it with the native series. It is a cross-check; the signals read the native
+  4H series.
+* `collect.py` plans and tracks collections over the existing collectors:
+  * a plan with caps, a dry run from stored data, per-item progress in `collection_runs` (migration 0012);
+  * resume of unfinished items, and a gap report after each item.
+* `experiments.py` turns a stored backtest run (backtest engine 2 records) into non-overlapping research trades in R.
+  It runs factor analysis and the pre-registered one-variable filters of `research-filters-1` under a fixed
+  protocol: training, then validation, then forward-only out-of-sample for a frozen candidate. The run's own later
+  segment is never used.
+* Verdicts are stored append-only in `research_experiments`.
+* `views.py`, `api.py` (read-only `/research/*`) and `__main__.py` (CLI with identical JSON) are the read side.
+
+Details and results: [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).

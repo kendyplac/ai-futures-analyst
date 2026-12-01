@@ -88,6 +88,14 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
 
   See [docs/BACKTESTING.md](docs/BACKTESTING.md). Historical performance does not guarantee future results.
 
+- **Stage 13.5 — Data collection & strategy research** (done): a coverage and quality report (per symbol,
+  timeframe and source); a planned, resumable historical collection on top of the existing collectors (dry run, caps,
+  stored progress, gap report); the 4H open-interest investigation; factor analysis and pre-registered single-filter
+  experiments with a training, then validation, then forward-only out-of-sample protocol.
+
+  **Result: no demonstrated edge.** On 5m / 15m the production rules lose about 0.23 R per trade after assumed costs,
+  and no filter survived. See [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).
+
 No trade execution, paper trading or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -664,3 +672,31 @@ curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?scenario=stress'
 * the production signal and risk tables are never written.
 
 Details, methodology and how to read the results: [docs/BACKTESTING.md](docs/BACKTESTING.md).
+
+## Data collection & strategy research (Stage 13.5)
+
+```bash
+alembic upgrade head                                   # migration 0012: collection_runs, research_experiments
+python -m app.research coverage --summary              # spans, missing bars, gaps, outliers per symbol / series
+python -m app.research collect --symbols BTC-USDT-SWAP --candles 15m=100 --open-interest 4H=90 --dry-run
+AFA_DERIVATIVES_ENABLED=true python -m app.research collect ...   # capped, resumable: collect --resume ID
+python -m app.research oi-check --symbol BTC-USDT-SWAP --days 60  # 4H open interest derived from 1H vs native
+python -m app.research factors 7 --segment in_sample   # outcomes by side, score, regime, volatility, exit, holding
+python -m app.research experiments 7                   # pre-registered one-variable filters, verdicts stored
+curl 'http://127.0.0.1:8000/research/experiments?run_id=7'
+```
+
+**Collection.**
+
+* The existing collectors are driven by a capped, validated plan with a dry run, per-item progress, resume and a gap
+  report.
+* Nothing is fabricated or filled, and stored final rows are never rewritten.
+
+**Experiments.**
+
+* Each experiment changes one variable, with a parameter fixed in advance.
+* It must pass training (n >= 30, at least +0.10 R, positive under stress costs), then validation. Only a frozen
+  survivor gets a forward-only out-of-sample evaluation.
+
+**Current result:** no measurable edge, no surviving filter, nothing frozen. Details and every result, including
+the failures: [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).

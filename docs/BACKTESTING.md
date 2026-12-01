@@ -82,9 +82,11 @@ curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?segment=out_of_sample'
   * Today's calendar is never used for the past.
 * **News.** It is only known from first sighting, so for older `t` the news component is missing: excluded and listed,
   never invented.
-* **Derivatives.** History is limited to what was backfilled (OKX serves about 30 days of open interest and
-  long/short at 5m / 1H, and nothing at 4H). Without it, the 1H / 4H rules (which require derivatives) give NO TRADE
-  (`required_component_missing`); it is reported, never substituted.
+* **Derivatives.** History is limited to what was backfilled. OKX keeps about 1,440 bars of open interest per
+  period (5m: 5 days, 15m: 15 days, 1H: 60 days) and about 90 days of 4H open interest and of settled funding. Without
+  it, the 1H / 4H rules (which require derivatives) give NO TRADE (`required_component_missing`); it is reported,
+  never substituted. Corrected in Stage 13.5: the Stage 13 runs had no 4H open interest because it had not been
+  collected (`oi-backfill --period 4H`), not because OKX lacks it (see docs/STRATEGY_RESEARCH.md).
 * **AI.** Stage 10 outputs exist only from when the analyst ran; disabled by default.
 
 The lookahead test changes the data from a cut-off onward and checks that no decision at or before the cut-off
@@ -200,7 +202,7 @@ the raw direction (a copy, never a signal).
 * **Immutability:** completed runs are immutable; the repository has no update path.
 * **Each run stores:**
   * the full configuration and its hash;
-  * the engine version (`backtest-engine-1`) and the rule versions;
+  * the engine version (`backtest-engine-2`; version 1 before the Stage 13.5 decision-record fields) and the rule versions;
   * the exact signal and risk parameters used;
   * a data fingerprint: a SHA-256 of every candle in reach, and the counts of the derivatives, news, macro and AI
     rows known by the end;
@@ -292,8 +294,10 @@ How to read these runs:
   even before costs.
 * **5m** is negative before costs in two of three segments, and the cost floor blocked most 5m signals
   (`volatility_below_cost_floor`).
-* **4H is NO TRADE throughout.** OKX serves no 4H open-interest history, so the required derivatives component is
-  missing (`required_component_missing`). This is a data limitation, reported rather than substituted.
+* **4H is NO TRADE throughout.** No 4H open interest had been collected, so the required derivatives component was
+  missing (`required_component_missing`). Correction (Stage 13.5): this run's text originally blamed OKX; in fact
+  OKX serves about 90 days of 4H open interest and the collection step had simply not requested it. With it
+  collected, 4H runs trade (docs/STRATEGY_RESEARCH.md).
 * **Few positions.** Most approved signals were skipped as `position_open_on_symbol`: one position per symbol with
   holding periods up to 2 days (1H).
 * **Direction.** The 1H and 15m signals were overwhelmingly SHORT in this period: one market phase, not a balanced
@@ -311,8 +315,8 @@ How to read these runs:
   optimistic in thin markets.
 * Same-bar ambiguity is resolved by 5m bars only where all of them are stored; otherwise stop-first is assumed (it
   may understate results; it never overstates them through fill ordering).
-* There is no historical macro calendar or news coverage before collection started, and no 4H open-interest history
-  at OKX: 4H runs are NO TRADE throughout.
+* There is no historical macro calendar or news coverage before collection started. Open interest history is short
+  (OKX: about 1,440 bars per period, 90 days at 4H), which bounds every 1H / 4H backtest.
 * Sizing uses realized equity. Funding is booked at a trade's final exit. Exchange margin tiers, liquidations and
   maintenance margin are not modelled.
 * The bootstrap assumes independent trades; overlapping trades make it optimistic.
