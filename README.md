@@ -68,7 +68,16 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   signals are unchanged - see [docs/SIGNALS.md](docs/SIGNALS.md#short-timeframes-5m--15m-stage-12-experimental).
   Experimental until validated by Stage 13 backtesting.
 
-No trade execution, risk management or Telegram yet. The system never places orders.
+- **Stage 12.5 — Risk management** (done): a deterministic, versioned risk assessment (`risk-rules-1`) of stored
+  LONG / SHORT signals. It proposes:
+  * an ATR / structure stop on the right side of the entry;
+  * targets at 1R / 2R / 3R with reward/risk after assumed fees;
+  * position size only from explicitly supplied account inputs, within leverage, exposure and aggregate-risk caps;
+  * timeframe-specific parameters, vetoes with reason codes, and append-only verifiable storage (migration 0010).
+
+  It never creates a direction, and stops are not guaranteed maximum losses; see [docs/RISK.md](docs/RISK.md).
+
+No trade execution or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -570,3 +579,42 @@ data, and an ATR below 2 x the assumed round-trip fee (10 bp, configuration, not
 slippage are not measured (no order-book data); every result says `validated_against_execution_costs: false`. Stage
 7.5 price vs open interest is not verified below 1H, so derivatives are unavailable at 5m / 15m (coverage 0.75), never
 replaced by hourly data. The 1H / 4H rules and results are unchanged.
+
+## Risk management (Stage 12.5)
+
+```bash
+alembic upgrade head                                   # migration 0010: risk_assessments table
+python -m app.risk rules --timeframe 1h                # parameters, caution multipliers, formulas (risk-rules-1)
+python -m app.risk assess 12                           # stop, targets, vetoes for stored signal 12 (no size)
+python -m app.risk assess 12 --equity 10000 --risk-percent 0.5 --leverage 2 --dry-run   # with a size, store nothing
+python -m app.risk explain 3                           # how the stop, targets and size were derived
+python -m app.risk verify 3                            # re-compute from the stored snapshot
+curl 'http://127.0.0.1:8000/risk/signals/12'
+```
+
+The risk engine evaluates an existing signal and never creates a direction. Its decisions:
+
+* `APPROVED`;
+* `REDUCED`: a caution, or the size capped;
+* `REJECTED`: every veto listed with a code and an explanation;
+* `NO_TRADE`: the signal is NO TRADE.
+
+How the levels and size are derived:
+
+* **Stop:** the wider of a timeframe-specific ATR multiple and a buffer beyond the recent swing, when that swing is
+  within 3 ATR. It is rounded away from the entry and must lie within the timeframe's stop limits.
+* **Targets:** ratios of the stop distance, rounded toward the entry. The best reward/risk after the ASSUMED fees must
+  reach 1.5.
+* **Position size:** computed only when account equity and risk % are supplied:
+  `equity x risk % / (stop distance + fee per unit)`, reduced by cautions and capped by exposure, leverage and
+  aggregate risk, then rounded down to the lot size. Leverage changes the margin, not the risk.
+
+**Vetoes** cover:
+
+* a NO TRADE, unverifiable, low-quality or stale signal;
+* stale or incomplete data, a missing entry or ATR, excessive volatility;
+* stop distance, reward/risk, macro event risk (or unknown), excessive funding;
+* a size that cannot be computed safely.
+
+Spread, slippage and liquidity are not measured. Every parameter is an editorial default, not backtested. Details,
+formulas and a hypothetical example: [docs/RISK.md](docs/RISK.md).

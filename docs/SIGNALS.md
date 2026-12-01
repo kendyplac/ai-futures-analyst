@@ -363,6 +363,9 @@ of the running API (12 of 12, including `rules --timeframe 5m / 15m`), and `time
 
 ## Safety
 
+Stage 12.5 risk assessments ([docs/RISK.md](RISK.md)) reference stored signals by id and never modify them; a
+signal's decision, score and verification are the same before and after it is assessed.
+
 No order, position, account or funds API exists or is called; signals are rows in a table and JSON on a read-only
 API. Generation reads the database only (no network). The AI analyst cannot change rules or bypass a block. Every
 LONG / SHORT names its inputs, cautions and why no block applied; every NO TRADE names its reasons.

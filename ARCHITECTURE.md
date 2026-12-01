@@ -53,7 +53,7 @@ imported by everyone and import nothing from the app.
 | `macro` | Collect the official macro calendar, store revisions, rule-based taxonomy, event-risk windows and scores (Stage 9) | `core`, `config`, `database`, `news` (feed fetcher), `derivatives` (run limits, API helpers), `market_data` (HTTP building blocks, single-instance lock) |
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs, cost limits and no trading authority (Stage 10) | `core`, `config`, `database`, `news`, `macro`, `derivatives` (overview, API helpers), `market_data` (candle repository, single-instance lock) |
 | `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11); experimental 5m / 15m rules with multi-timeframe context (Stage 12) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
-| `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
+| `risk` | Deterministic risk assessment of stored signals: stop, targets, reward/risk after fees, vetoes, position size from explicit account inputs within caps (Stage 12.5) | `core`, `config`, `database`, `signals` (repository, verification, input readers, timeframe names), `technical_analysis`, `market_data` (candle repository), `derivatives` (API helpers) |
 | `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
 | `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
 | `telegram` | Notifications and commands | `signals`, `paper_trading`, `monitoring` |
@@ -316,3 +316,29 @@ derivatives components; countertrend handling; noise, volume, breakout and crowd
 against an assumed fee; and a `timeframe_alignment` report. It reuses the Stage 11 helpers without changing them.
 Short-timeframe signals are experimental until Stage 13 backtesting. No migration was needed: `signals.timeframe`
 already holds `15m`.
+
+## Risk management (Stage 12.5)
+
+`app/risk/` evaluates a STORED LONG / SHORT signal and never creates a direction or trades. Its modules:
+
+* `inputs.py` builds one point-in-time snapshot at the assessment `as_of`, which must be at or after the signal's
+  creation:
+  * the signal's reference fields, and whether it still verifies;
+  * the Stage 5 analysis of the signal's timeframe on candles closed by `as_of`: the exact stored close as entry
+    reference, ATR, volatility state, freshness, consecutive candles and confirmed swings;
+  * funding and macro event risk through the Stage 11 readers;
+  * exactly the account and instrument inputs the user supplied, validated, never defaulted.
+* `engine.py` is pure and versioned (`risk-rules-1`):
+  * the ATR / structure stop and targets, with reward/risk after an assumed fee;
+  * cautions that reduce the suitability, and vetoes with reason codes (fail closed);
+  * Decimal position sizing within exposure, leverage and aggregate-risk caps;
+  * timeframe-specific parameters.
+* `repository.py` stores assessments append-only in `risk_assessments` (migration 0010). A foreign key points to
+  `signals`, which is never modified. Each row holds the snapshot, its hash, the parameters, the result and queryable
+  columns.
+* `service.py` assesses (a deliberate CLI operation; database reads only) and verifies (re-computation plus a column
+  check).
+* `views.py`, `api.py` (read-only `/risk/*`, no trading endpoint) and `__main__.py` (CLI with identical JSON) are the
+  read side.
+
+Stages 11 / 12 and the signal endpoints are unchanged. Details: [docs/RISK.md](docs/RISK.md).
