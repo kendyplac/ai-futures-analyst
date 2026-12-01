@@ -73,7 +73,13 @@ def protocol_view() -> dict[str, Any]:
             "experiments": [{"key": e.key, "hypothesis": e.hypothesis, "rationale": e.rationale,
                              "parameter": e.parameter, "cooldown_bars": e.cooldown_bars,
                              "applies_to": list(e.applies_to)} for e in EXPERIMENTS],
-            "not_run": NOT_RUN, "disclaimer": DISCLAIMER}
+            "not_run": NOT_RUN, "candidates": _variants_protocol(), "disclaimer": DISCLAIMER}
+
+
+def _variants_protocol() -> dict[str, Any]:
+    from app.research.variants import protocol
+
+    return protocol()
 
 
 def _exp(row: Any, full: bool) -> dict[str, Any]:

@@ -10,6 +10,7 @@
     python -m app.research protocol
     python -m app.research factors RUN_ID [--segment in_sample|validation]
     python -m app.research experiments RUN_ID          # run the pre-registered experiments on a backtest run
+    python -m app.research candidates RUN_ID           # the Stage 13.6 candidate variants (research-candidates-2)
     python -m app.research list [--run-id N] | experiment ID
     python -m app.research oos EXPERIMENT_ID NEW_RUN_ID  # forward out-of-sample of a frozen candidate
 
@@ -86,6 +87,8 @@ def _parser() -> argparse.ArgumentParser:
     fa.add_argument("--segment")
     sub.add_parser("experiments", help="run the pre-registered experiments on a completed run").add_argument(
         "run_id", type=int)
+    sub.add_parser("candidates", help="run the pre-registered Stage 13.6 candidate variants on a completed run"
+                   ).add_argument("run_id", type=int)
     ls = sub.add_parser("list")
     ls.add_argument("--run-id", type=int)
     sub.add_parser("experiment").add_argument("experiment_id", type=int)
@@ -191,6 +194,13 @@ def main(argv: list[str] | None = None, *, engine: Any = None, clock: Callable[[
 
             rows = run_experiments(engine, args.run_id, clock=clock)
             print(_dump({"run_id": args.run_id, "experiments": [
+                {k: r[k] for k in ("key", "status")} | {"reasons": r["results"]["verdict_reasons"]} for r in rows]}))
+            return 0
+        if args.cmd == "candidates":
+            from app.research.variants import run_variants
+
+            rows = run_variants(engine, settings, args.run_id, clock=clock)
+            print(_dump({"run_id": args.run_id, "rules_version": rows[0]["rules_version"], "variants": [
                 {k: r[k] for k in ("key", "status")} | {"reasons": r["results"]["verdict_reasons"]} for r in rows]}))
             return 0
         if args.cmd == "oos":
