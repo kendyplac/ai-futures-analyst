@@ -774,3 +774,53 @@ class BacktestTrade(Base):
     exit_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     exit_reason: Mapped[str] = mapped_column(String(16), nullable=False)
     record: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class CollectionRun(Base):
+    """One planned historical collection (Stage 13.5): the plan (dataset x symbol x series x window), the limits it
+    was validated against, and per-item progress so an interrupted run can be resumed. Fetching is done by the
+    existing collectors (pagination, rate limits, retries, idempotent saves); this row only tracks it. A completed
+    run is never modified."""
+
+    __tablename__ = "collection_runs"
+    __table_args__ = (
+        Index("ix_collection_runs_created", "created_at", "id"),
+        CheckConstraint("status IN ('running', 'completed', 'partial', 'failed', 'interrupted')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    plan: Mapped[list] = mapped_column(JSON, nullable=False)
+    limits: Mapped[dict] = mapped_column(JSON, nullable=False)
+    progress: Mapped[list] = mapped_column(JSON, nullable=False)
+    source: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class ResearchExperiment(Base):
+    """One pre-registered filter experiment (Stage 13.5) on a stored backtest run: hypothesis, the fixed filter
+    parameters (rule set ``research-filters-1``), the protocol, results on the training and validation segments
+    and the verdict. Out-of-sample results exist only for a frozen candidate on data after its freeze. Append-only."""
+
+    __tablename__ = "research_experiments"
+    __table_args__ = (
+        Index("ix_research_experiments_run", "run_id", "id"),
+        CheckConstraint("status IN ('baseline', 'rejected_training', 'rejected_validation', 'insufficient_data', "
+                        "'not_applicable', 'candidate_frozen')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("backtest_runs.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    rules_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    key: Mapped[str] = mapped_column(String(48), nullable=False)
+    hypothesis: Mapped[str] = mapped_column(Text, nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    results: Mapped[dict] = mapped_column(JSON, nullable=False)
+    result_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    frozen_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
