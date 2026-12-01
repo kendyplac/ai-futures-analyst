@@ -96,7 +96,18 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   **Result: no demonstrated edge.** On 5m / 15m the production rules lose about 0.23 R per trade after assumed costs,
   and no filter survived. See [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).
 
-No trade execution, paper trading or Telegram yet. The system never places orders.
+- **Stage 13.6 — Final strategy research** (done): 4 pre-registered candidate variants (wider stop, confirmation
+  entry, strong trend, cost cap), re-simulated on the stored runs under the same protocol. None passed, so the
+  current strategy is frozen unchanged and labelled UNVALIDATED. See
+  [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md) section 10.
+- **Stage 14 — Forward testing / paper trading** (done): immutable, hashed strategy versions; forward runs that
+  evaluate the frozen version on new market data (point in time, append-only decisions with every NO TRADE reason);
+  a SIMULATED portfolio (next-open entries, stop-first, partial take profits, fees, slippage, funding, MAE / MFE,
+  equity); a locked, bounded tick with incremental collection; read-only `/paper/*` API and CLI; evaluation
+  thresholds (INSUFFICIENT DATA below 100 trades / 30 days). See [docs/FORWARD_TESTING.md](docs/FORWARD_TESTING.md).
+
+No real-money trading, no exchange order execution and no Telegram. The system never places orders; paper trading
+is SIMULATED.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -700,3 +711,28 @@ curl 'http://127.0.0.1:8000/research/experiments?run_id=7'
 
 **Current result:** no measurable edge, no surviving filter, nothing frozen. Details and every result, including
 the failures: [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).
+
+## Forward testing / paper trading (Stage 14) — SIMULATED
+
+```bash
+alembic upgrade head                                   # migration 0013: strategy versions, forward runs, paper tables
+python -m app.paper_trading freeze forward-candidate-1 # immutable, hashed configuration (UNVALIDATED)
+python -m app.paper_trading start forward-candidate-1  # decisions for bar closes after now
+AFA_DERIVATIVES_ENABLED=true python -m app.paper_trading tick        # run every 5 minutes (cron / systemd)
+python -m app.paper_trading status                     # verdict, metrics, health; also GET /paper/status
+python -m app.paper_trading evaluation 1               # INSUFFICIENT DATA until 100 trades and 30 days
+```
+
+**What a tick does.**
+
+* It collects incrementally, then records a point-in-time decision for every new bar close of the frozen version,
+  including NO TRADE with its reasons.
+* It simulates positions on stored bars (next-open entry, stop-first, partial take profits, fees, slippage,
+  funding) and keeps a simulated account.
+
+**Guarantees.**
+
+* Everything is append-only and verified against the version hash; a changed strategy is a new version and a new
+  run.
+* No order is ever placed and no trading credential is used. Results are hypothetical and never real profits.
+* Details: [docs/FORWARD_TESTING.md](docs/FORWARD_TESTING.md).

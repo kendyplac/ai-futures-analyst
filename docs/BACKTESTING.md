@@ -32,7 +32,8 @@ curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?segment=out_of_sample'
 
 ## Methodology
 
-1. **Decisions** (`app/backtesting/replay.py`).
+1. **Decisions** (`app/backtesting/replay.py`; since Stage 14, `evaluate` and `decision_record` are shared with the
+   forward test, and the records are byte-identical).
    * Decision times are the bar closes of each signal timeframe: from `start` (aligned up to the bar grid), every
      `step_bars` bars, while at least one bar remains before `end`.
    * At each decision time `t` the production readers build the snapshot (`signals.inputs.gather`), the production

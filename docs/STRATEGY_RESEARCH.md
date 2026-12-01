@@ -1,4 +1,4 @@
-# Data collection & strategy research (Stage 13.5)
+# Data collection & strategy research (Stages 13.5 and 13.6)
 
 **Bottom line (2026-12-01, BTC-USDT-SWAP and ETH-USDT-SWAP, real OKX data): the current strategy has NOT
 demonstrated a measurable edge.**
@@ -363,3 +363,70 @@ verdict.
   position, outages and margin mechanics are not modelled.
 * **No untouched out-of-sample period.** Every stored day has been looked at, so the only valid test of any future
   rule change is forward.
+
+## 10. Stage 13.6 — final strategy research (candidate variants)
+
+`app/research/variants.py`, rule set `research-candidates-2`, same protocol as section 4. Every row is stored in
+`research_experiments`. Reproduce with `python -m app.research candidates RUN_ID`.
+
+A variant changes ONE thing and never edits the production rules:
+
+* **a filter** on what was known at the decision;
+* **the levels:** the risk engine's stop distance scaled, targets at the same R multiples, risk per trade unchanged in
+  R, capped by the engine's maximum stop distance;
+* **the entry timing:** one bar later, only after a confirming bar.
+
+Outcomes are re-simulated with the Stage 13 simulator on the run's stored bars. Re-simulating the unchanged levels
+reproduces all 36,935 stored outcomes of runs 5-8 byte for byte.
+
+| Variant | Hypothesis (fixed before results) | Basis |
+|---|---|---|
+| `wider_stop_1_5x` | stops are placed inside noise; 1.5x wider (same R targets) helps and costs a third less per R | Stage 13.5: quick stop-outs dominate |
+| `confirmation_entry` | entering one bar later, after a bar closing in the trade's direction without touching the stop, avoids immediate stop-outs | same |
+| `strong_trend` | trade only when the signal and higher timeframe trends both agree with the side | **post hoc** (13.5 factor analysis of the same training data) |
+| `max_cost_0_20r` | skip setups whose estimated round-trip base cost exceeds 0.20 R | **post hoc** (13.5 cost finding) |
+
+**Training results.** Each cell is: filtered n, change in mean net R vs the baseline (base costs), filtered mean R
+under stress costs, verdict. Training baselines: 4H n25 -0.054; 1H n35 -0.249; 15m n143 -0.229; 5m n114 -0.239.
+
+| Variant | 4H | 1H | 15m | 5m |
+|---|---|---|---|---|
+| wider_stop_1_5x | n19 **+0.159** / +0.013: insufficient | n23 **+0.194** / -0.248: insufficient | n123 +0.056 / -0.460: rejected | n82 **+0.164** / -0.388: rejected (stress) |
+| confirmation_entry | n20 +0.010 / -0.140: insufficient | n26 **+0.317** / -0.125: insufficient | n109 -0.034 / -0.599: rejected | n86 +0.083 / -0.484: rejected |
+| strong_trend | n7 -0.111 / -0.284: insufficient | n12 -0.142 / -0.667: insufficient | n79 **+0.171** / -0.444: rejected (stress) | n73 +0.002 / -0.657: rejected |
+| max_cost_0_20r | n25 0.000 / -0.196: insufficient | n29 +0.095 / -0.370: insufficient | n34 +0.079 / -0.395: rejected | n20 +0.123 / -0.359: insufficient |
+
+**Validation** (stored for transparency, NOT a test: the verdict reads it only for training survivors, and there
+were none). Each cell is filtered mean R (base) with n, against the validation baseline:
+
+| Variant | 4H (baseline -0.127) | 1H (baseline -0.154) | 15m (baseline -0.119) | 5m (baseline -0.241) |
+|---|---|---|---|---|
+| wider_stop_1_5x | -0.015 (n9) | -0.213 (n20) | +0.043 (n118; stress -0.190) | -0.048 (n55; stress -0.344) |
+| confirmation_entry | -0.081 (n8) | -0.065 (n21) | -0.034 (n113) | -0.216 (n62) |
+| strong_trend | -0.061 (n1) | -0.190 (n13) | +0.097 (n84; stress -0.198) | -0.317 (n52) |
+| max_cost_0_20r | -0.127 (n11) | -0.117 (n20) | -0.173 (n71) | -0.136 (n21) |
+
+**Stratifications** (`factors RUN --segment in_sample|validation`):
+
+* **Volatility regimes swap sign** between training and validation. For example, on 15m, high volatility is -0.02 R
+  in training but -0.32 R in validation, and low volatility is -0.27 R vs +0.03 R.
+* **LONG / SHORT cannot be separated from the market phase.** 5m training is 112 SHORT vs 2 LONG; 15m validation is
+  138 SHORT vs 7 LONG.
+* Neither is a usable filter.
+
+**Findings, stated plainly:**
+
+1. **No variant passed the protocol on any timeframe.** None is statistically credible.
+2. **The wider stop is the most consistent direction.** It improved training on all four timeframes and validation
+   on three (not 1H). It still loses under stress costs on 1H, 15m and 5m, and its 4H / 1H samples are too small.
+   It is stored as the EXPERIMENTAL version `candidate-wider-stop-1`, NOT frozen and NOT forward-tested.
+3. **`strong_trend` on 15m reduces the loss** (training +0.171 R, validation +0.097 R), but it is post hoc, negative
+   under stress costs, and part of its validation evidence was already published in Stage 13.5.
+4. **Rapid stop-outs, sideways markets and cost drag remain the strategy's weaknesses.** No single change fixes them
+   after realistic costs.
+
+**Decision (Stage 14):**
+
+* The CURRENT strategy is frozen unchanged as `forward-candidate-1`, **UNVALIDATED — FORWARD OBSERVATION ONLY**,
+  and observed on forward data (docs/FORWARD_TESTING.md).
+* Nothing here is evidence of profitability.

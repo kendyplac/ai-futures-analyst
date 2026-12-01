@@ -56,7 +56,7 @@ imported by everyone and import nothing from the app.
 | `risk` | Deterministic risk assessment of stored signals: stop, targets, reward/risk after fees, vetoes, position size from explicit account inputs within caps (Stage 12.5) | `core`, `config`, `database`, `signals` (repository, verification, input readers, timeframe names), `technical_analysis`, `market_data` (candle repository), `derivatives` (API helpers) |
 | `backtesting` | Point-in-time replay of the production signal and risk engines, trade simulation with assumed costs, portfolio accounting, metrics with uncertainty, chronological splits, rule analysis, stored verifiable runs (Stage 13) | `config`, `database`, `signals` (readers, rules), `risk` (readers, engine, sizing), `market_data` (candle repository), `derivatives` (funding history, API helpers) |
 | `research` | Coverage and quality of stored history, 4H open-interest derivation check, planned resumable collection on the existing collectors, factor analysis and pre-registered filter experiments on stored backtest runs (Stage 13.5) | `config`, `database`, `market_data`, `derivatives` (collectors, repository), `backtesting` (stored runs), `signals` (symbol validation) |
-| `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
+| `paper_trading` (Stage 14) | Versioned, immutable strategy configurations; forward runs that evaluate a frozen version on new data; append-only decisions; SIMULATED positions and account; the tick (collection + runs); read-only `/paper/*` API and CLI | `backtesting` (replay `evaluate`, simulator), `risk` (`size_position`), `signals` (rules registry), `research` (collection runs), `database` |
 | `telegram` | Notifications and commands | `signals`, `paper_trading`, `monitoring` |
 | `dashboard` | Read-only web UI/API over stored data | `database`, `monitoring` |
 | `monitoring` | Health checks, data-freshness, error alerts | `core`, `database` |
@@ -388,3 +388,28 @@ Details: [docs/BACKTESTING.md](docs/BACKTESTING.md).
 * `views.py`, `api.py` (read-only `/research/*`) and `__main__.py` (CLI with identical JSON) are the read side.
 
 Details and results: [docs/STRATEGY_RESEARCH.md](docs/STRATEGY_RESEARCH.md).
+
+Stage 13.6 adds `variants.py`: pre-registered candidate variants (filter, scaled levels or delayed entry) that are
+re-simulated on a stored run's bars with the Stage 13 simulator.
+
+## Forward testing / paper trading (Stage 14)
+
+`app/paper_trading/` is SIMULATED; there is no order path anywhere.
+
+* **`strategies.py`.** Materializes a version's complete configuration once (`freeze`). It is hashed and stored
+  immutable in `strategy_versions`, with a status (baseline / experimental / frozen_forward / validated, the last
+  never set by code).
+* **`engine.py`.** `tick` takes a lock in `paper_ticks`, collects through the Stage 13.5 collection runs, then
+  advances every active `forward_runs` row. For each run it:
+  * verifies the configuration hash and rule versions (a mismatch invalidates the run);
+  * evaluates every due bar close with `app.backtesting.replay.evaluate`, using the run's stored parameters and
+    `as_of` = the bar close;
+  * applies overlays and portfolio checks (`size_position`), storing decisions append-only in `forward_decisions`;
+  * re-simulates positions on stored final bars with `simulate_trade`, appending fills to
+    `paper_position_events` (a disagreement is a `conflict`, never a rewrite);
+  * stores an account snapshot in `paper_equity`.
+* **`views.py`.** Metrics (reusing `backtesting.metrics.trade_metrics`), breakdowns, NO TRADE categories, equity,
+  health and the evaluation verdict against fixed thresholds. `api.py` (GET only) and `__main__.py` return the same
+  JSON.
+
+Migration 0013 adds the seven tables. Details: [docs/FORWARD_TESTING.md](docs/FORWARD_TESTING.md).
