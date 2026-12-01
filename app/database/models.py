@@ -696,3 +696,81 @@ class RiskAssessment(Base):
     inputs: Mapped[dict] = mapped_column(JSON, nullable=False)
     params: Mapped[dict] = mapped_column(JSON, nullable=False)
     result: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class BacktestRun(Base):
+    """One historical backtest (Stage 13): its configuration, the rule versions and parameters, a fingerprint of the
+    stored data it read, and - once completed - its results and a hash over everything. A completed run is never
+    modified. Hypothetical simulation only: nothing was traded."""
+
+    __tablename__ = "backtest_runs"
+    __table_args__ = (
+        Index("ix_backtest_runs_created", "created_at", "id"),
+        CheckConstraint("status IN ('running', 'completed', 'failed', 'interrupted')", name="status_valid"),
+        CheckConstraint("start_at < end_at", name="period_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    engine_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    start_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    end_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    symbols: Mapped[list] = mapped_column(JSON, nullable=False)
+    timeframes: Mapped[list] = mapped_column(JSON, nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    rules_versions: Mapped[dict] = mapped_column(JSON, nullable=False)
+    parameters: Mapped[dict] = mapped_column(JSON, nullable=False)
+    data_fingerprint: Mapped[dict] = mapped_column(JSON, nullable=False)
+    decisions_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trades_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    run_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class BacktestDecision(Base):
+    """One replayed decision of a backtest: the production signal and risk results at that time (compact) and the
+    counterfactual outcome of its levels. Never a production signal."""
+
+    __tablename__ = "backtest_decisions"
+    __table_args__ = (
+        Index("ix_backtest_decisions_run_seq", "run_id", "seq"),
+        Index("ix_backtest_decisions_run_instrument", "run_id", "symbol", "timeframe", "decision_time"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("backtest_runs.id"), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    decision_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    segment: Mapped[str] = mapped_column(String(16), nullable=False)
+    signal_decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    risk_decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    record: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class BacktestTrade(Base):
+    """One simulated (hypothetical) trade of a backtest in one cost scenario and segment."""
+
+    __tablename__ = "backtest_trades"
+    __table_args__ = (
+        Index("ix_backtest_trades_run_scenario", "run_id", "scenario", "segment", "seq"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("backtest_runs.id"), nullable=False)
+    scenario: Mapped[str] = mapped_column(String(24), nullable=False)
+    segment: Mapped[str] = mapped_column(String(16), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    entry_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    exit_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    exit_reason: Mapped[str] = mapped_column(String(16), nullable=False)
+    record: Mapped[dict] = mapped_column(JSON, nullable=False)

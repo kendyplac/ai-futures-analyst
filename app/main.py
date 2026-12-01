@@ -23,6 +23,7 @@ from app.macro.api import router as macro_router
 from app.ai_analyst.api import router as ai_router
 from app.signals.api import router as signals_router
 from app.risk.api import router as risk_router
+from app.backtesting.api import router as backtests_router
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,7 @@ def create_app() -> FastAPI:
     app.include_router(ai_router)
     app.include_router(signals_router)
     app.include_router(risk_router)
+    app.include_router(backtests_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health(engine: Engine | None = Depends(get_engine)) -> HealthResponse:
