@@ -824,3 +824,162 @@ class ResearchExperiment(Base):
     results: Mapped[dict] = mapped_column(JSON, nullable=False)
     result_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     frozen_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class StrategyVersion(Base):
+    """One versioned strategy configuration (Stage 14): every rule version and parameter, the portfolio, cost and
+    execution assumptions, materialized ONCE and hashed. Immutable: the repository has no update path; any change
+    is a new version. ``status`` separates the baseline, experimental candidates, frozen forward-testing candidates
+    and (never set automatically) validated strategies."""
+
+    __tablename__ = "strategy_versions"
+    __table_args__ = (
+        UniqueConstraint("version", name="uq_strategy_versions_version"),
+        CheckConstraint("status IN ('baseline', 'experimental', 'frozen_forward', 'validated', 'retired')",
+                        name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    version: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    designation: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    engine_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+
+
+class ForwardRun(Base):
+    """One forward (paper) evaluation period of ONE strategy version (Stage 14). Decisions exist only for bar closes
+    after ``started_at``. A stopped or invalidated run is final; a changed strategy is a new version and a new run."""
+
+    __tablename__ = "forward_runs"
+    __table_args__ = (
+        Index("ix_forward_runs_status", "status", "id"),
+        CheckConstraint("status IN ('active', 'stopped', 'invalidated')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    strategy_version_id: Mapped[int] = mapped_column(_ID, ForeignKey("strategy_versions.id"), nullable=False)
+    version: Mapped[str] = mapped_column(String(48), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    stopped_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_tick_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class ForwardDecision(Base):
+    """One forward decision at a bar close (Stage 14), evaluated with only the data known at that time: the signal,
+    the risk assessment, the levels, cost estimates, data freshness and a snapshot hash. NO_TRADE rows carry their
+    reasons. Append-only: one row per run, instrument and bar close, never updated."""
+
+    __tablename__ = "forward_decisions"
+    __table_args__ = (
+        UniqueConstraint("run_id", "symbol", "timeframe", "decision_time", name="uq_forward_decisions_key"),
+        Index("ix_forward_decisions_run_time", "run_id", "decision_time"),
+        CheckConstraint("outcome IN ('LONG', 'SHORT', 'NO_TRADE')", name="outcome_valid"),
+        CheckConstraint("mode IN ('live', 'catch_up')", name="mode_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("forward_runs.id"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    decision_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    strategy_version: Mapped[str] = mapped_column(String(48), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    signal_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    reasons: Mapped[list] = mapped_column(JSON, nullable=False)
+    mode: Mapped[str] = mapped_column(String(12), nullable=False)
+    evaluation_delay_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    record: Mapped[dict] = mapped_column(JSON, nullable=False)
+    snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class PaperPosition(Base):
+    """One SIMULATED position opened by a forward decision (Stage 14). ``plan`` (side, levels, size, cost
+    assumptions) is fixed when it is created; ``state`` is a summary re-derived from stored bars and the append-only
+    ``paper_position_events``. No order is ever sent anywhere."""
+
+    __tablename__ = "paper_positions"
+    __table_args__ = (
+        UniqueConstraint("decision_id", name="uq_paper_positions_decision_id"),
+        Index("ix_paper_positions_run_status", "run_id", "status"),
+        CheckConstraint("side IN ('LONG', 'SHORT')", name="side_valid"),
+        CheckConstraint("status IN ('pending_entry', 'open', 'closed', 'cancelled', 'conflict')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("forward_runs.id"), nullable=False)
+    decision_id: Mapped[int] = mapped_column(_ID, ForeignKey("forward_decisions.id"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    side: Mapped[str] = mapped_column(String(5), nullable=False)
+    decision_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    plan: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class PaperPositionEvent(Base):
+    """One simulated fill or cash event of a paper position (entry, take profit, stop, time exit, funding, ...).
+    Append-only; a later re-simulation that disagrees with stored events is a conflict, never a rewrite."""
+
+    __tablename__ = "paper_position_events"
+    __table_args__ = (
+        UniqueConstraint("position_id", "seq", name="uq_paper_position_events_key"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    position_id: Mapped[int] = mapped_column(_ID, ForeignKey("paper_positions.id"), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    event_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    data: Mapped[dict] = mapped_column(JSON, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+
+
+class PaperEquityPoint(Base):
+    """The SIMULATED account of a forward run at one tick: realized cash, mark-to-market equity, open positions,
+    open risk and exposure (exact decimal strings). Append-only, one point per run and time."""
+
+    __tablename__ = "paper_equity"
+    __table_args__ = (
+        UniqueConstraint("run_id", "time", name="uq_paper_equity_key"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    run_id: Mapped[int] = mapped_column(_ID, ForeignKey("forward_runs.id"), nullable=False)
+    time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    values: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class PaperTick(Base):
+    """One execution of the forward-test tick (Stage 14): collection, then every active run. ``running`` doubles as
+    the lock against overlapping ticks (a stale one is marked ``abandoned``)."""
+
+    __tablename__ = "paper_ticks"
+    __table_args__ = (
+        Index("ix_paper_ticks_started", "started_at", "id"),
+        CheckConstraint("status IN ('running', 'completed', 'partial', 'failed', 'interrupted', 'abandoned')",
+                        name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    heartbeat_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    collection_run_id: Mapped[int | None] = mapped_column(_ID, ForeignKey("collection_runs.id"), nullable=True)
+    summary: Mapped[dict] = mapped_column(JSON, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)

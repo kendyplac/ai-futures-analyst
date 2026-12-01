@@ -1,4 +1,3 @@
-"""Simulated trading with no real money. Planned for Stage 14.
-
-Placeholder package: no logic is implemented yet.
+"""Forward testing / paper trading (Stage 14): a frozen, versioned strategy evaluated on newly arriving market data
+with a SIMULATED portfolio. No real money, no exchange order execution, no trading credentials.
 """
