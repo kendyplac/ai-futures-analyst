@@ -34,6 +34,9 @@ curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?segment=out_of_sample'
 
 1. **Decisions** (`app/backtesting/replay.py`; since Stage 14, `evaluate` and `decision_record` are shared with the
    forward test, and the records are byte-identical).
+   * **A known timing optimism (found in Stage 14):** a final derivatives bar is treated as available at its period
+     end, but a live system stores it as final only 300 s later (docs/FORWARD_TESTING.md, Limitations). On 1H / 4H
+     the replay therefore uses one more derivatives bar than a live decision at the same bar close could.
    * Decision times are the bar closes of each signal timeframe: from `start` (aligned up to the bar grid), every
      `step_bars` bars, while at least one bar remains before `end`.
    * At each decision time `t` the production readers build the snapshot (`signals.inputs.gather`), the production

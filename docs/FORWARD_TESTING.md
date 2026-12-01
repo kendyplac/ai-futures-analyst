@@ -304,6 +304,21 @@ validation, in R) as a reference.
 * **OHLC resolution.** An exit inside a bar is known only when the bar closes; a 4H position's fills are determined
   at 4H closes.
 * **Unrealized PnL** uses the last stored close of the position's timeframe.
+* **Derivatives timing differs from the backtests** (found during this stage's live verification).
+  * An OKX open-interest or long/short bar is stored as FINAL only once it is received at least the finality grace
+    (300 s) after its end. A final bar is then "available from its period end".
+  * A live decision at a bar close `t` therefore cannot see the bar ending at `t`: it uses the previous one. A
+    backtest replay, run later, sees the final bar ending at `t`.
+  * Consequences:
+    * forward decisions are strictly point in time (more conservative);
+    * on 1H / 4H, where derivatives are required, forward inputs are one derivatives period older than the
+      historical research assumed;
+    * re-evaluating a forward decision later can give a different input hash, even though decisions are
+      reproducible. On 2026-12-01, all 16 live decisions re-evaluated with the same outcome, score, risk and levels;
+      14 of 16 had a different input hash because of open-interest / long-short rows received after the decision.
+  * The stored forward record (with its snapshot hash) is the evidence of what was known live.
+  * Aligning the two (modelling availability as period end + grace in backtests, or a shorter grace with a
+    documented delay before 1H / 4H decisions) is a NEW version decision, not a change to a running test.
 * **Liquidations.** They are a live WebSocket sample (OKX offers no liquidation history), so they exist only while
   the stream process runs. The signal rules do not require them.
 * **Scheduling.** The project does not run a scheduler. Continuous observation needs a persistent host with cron or
@@ -316,5 +331,20 @@ validation, in R) as a reference.
 
 ## Status when this stage was completed (2026-12-01)
 
-See the final report of Stage 14 (README) for the run's first observations. They are too few for any conclusion:
-**INSUFFICIENT DATA — CONTINUE FORWARD TESTING.**
+Forward run 1 of `forward-candidate-1` (config hash `8357d18b…7c5b`) started at **2026-12-01 20:24:12 UTC**. It ran
+in this stage's container with a 5-minute tick loop and the liquidation stream, all on public OKX data:
+
+* **Ticks.** Every tick completed, and every collection completed (24 of 24 items per tick, about 20 s).
+* **Decisions.** The first decisions were all NO TRADE (insufficient score and the 5m / 15m cost floor), recorded
+  with their reasons.
+* **Positions.** No simulated position had been opened yet.
+* **Health.** No warnings; liquidation events from the stream are stored.
+* **End-to-end check.** The full chain was verified on stored data before the live start: a copy of the database,
+  replayed with a simulated clock over 8.5 hours of 2026-12-01, produced 292 decisions and 2 simulated 1H LONG
+  trades. Both were sized at 0.5 % and stopped out at -1.13 R and -1.12 R, with appended events and equity
+  snapshots.
+
+The container that ran this is ephemeral: continuing the test needs a persistent host running `tick` every 5 minutes
+(see Quick reference).
+
+**Verdict: INSUFFICIENT DATA — CONTINUE FORWARD TESTING.**
