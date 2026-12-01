@@ -77,7 +77,18 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
 
   It never creates a direction, and stops are not guaranteed maximum losses; see [docs/RISK.md](docs/RISK.md).
 
-No trade execution or Telegram yet. The system never places orders.
+- **Stage 13 — Backtesting & strategy validation** (done): point-in-time replay of the production signal and risk
+  engines on stored data. It provides:
+  * a deterministic trade simulation (next-open entries, stop-first on ambiguous bars, gaps, partial exits) with
+    assumed optimistic / base / stress costs and funding;
+  * one hypothetical account with the Stage 12.5 sizing;
+  * chronological in-sample / validation / out-of-sample segments and walk-forward windows;
+  * metrics with Wilson and bootstrap intervals, and a counterfactual rule analysis;
+  * reproducible, verifiable stored runs (migration 0011).
+
+  See [docs/BACKTESTING.md](docs/BACKTESTING.md). Historical performance does not guarantee future results.
+
+No trade execution, paper trading or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -618,3 +629,38 @@ How the levels and size are derived:
 
 Spread, slippage and liquidity are not measured. Every parameter is an editorial default, not backtested. Details,
 formulas and a hypothetical example: [docs/RISK.md](docs/RISK.md).
+
+## Backtesting (Stage 13)
+
+```bash
+alembic upgrade head                                   # migration 0011: backtest tables
+python -m app.backtesting run --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --timeframes 1H,15m \
+    --start 2026-11-03T00:00:00Z --end 2026-12-01T12:00:00Z \
+    --in-sample-end 2026-11-17T00:00:00Z --validation-end 2026-11-24T00:00:00Z \
+    --instrument BTC-USDT-SWAP=0.01,0.01,0.01,0.1 --instrument ETH-USDT-SWAP=0.1,0.01,0.01,0.01
+python -m app.backtesting metrics 1 --segment out_of_sample   # base costs; --scenario stress
+python -m app.backtesting analysis 1                   # what each rule did (counterfactual, in R)
+python -m app.backtesting verify 1 --replay            # integrity + re-run compared by hash
+curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?scenario=stress'
+```
+
+**Decisions** come from the production readers and engines at each bar close, using only data known then:
+
+* closed candles, derivatives by availability, news by first sighting, macro revisions by when they were seen;
+* AI disabled by default;
+* the macro calendar is unknown before collection started (`macro_mode`, documented).
+
+**Outcomes** are simulated afterwards:
+
+* market entries at the next open;
+* stop-first when a bar touches both levels (unless 5m bars resolve it), gaps at the open, partial exits at the
+  targets, time and end-of-period exits;
+* fees, spread, slippage and funding as stated assumptions in three scenarios.
+
+**Results:**
+
+* shown before and after costs, per chronological segment (each with its own hypothetical account);
+* sample-size warnings, intervals and a cost sensitivity table;
+* the production signal and risk tables are never written.
+
+Details, methodology and how to read the results: [docs/BACKTESTING.md](docs/BACKTESTING.md).

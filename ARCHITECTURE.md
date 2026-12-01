@@ -54,7 +54,7 @@ imported by everyone and import nothing from the app.
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs, cost limits and no trading authority (Stage 10) | `core`, `config`, `database`, `news`, `macro`, `derivatives` (overview, API helpers), `market_data` (candle repository, single-instance lock) |
 | `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11); experimental 5m / 15m rules with multi-timeframe context (Stage 12) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
 | `risk` | Deterministic risk assessment of stored signals: stop, targets, reward/risk after fees, vetoes, position size from explicit account inputs within caps (Stage 12.5) | `core`, `config`, `database`, `signals` (repository, verification, input readers, timeframe names), `technical_analysis`, `market_data` (candle repository), `derivatives` (API helpers) |
-| `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
+| `backtesting` | Point-in-time replay of the production signal and risk engines, trade simulation with assumed costs, portfolio accounting, metrics with uncertainty, chronological splits, rule analysis, stored verifiable runs (Stage 13) | `config`, `database`, `signals` (readers, rules), `risk` (readers, engine, sizing), `market_data` (candle repository), `derivatives` (funding history, API helpers) |
 | `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
 | `telegram` | Notifications and commands | `signals`, `paper_trading`, `monitoring` |
 | `dashboard` | Read-only web UI/API over stored data | `database`, `monitoring` |
@@ -342,3 +342,27 @@ already holds `15m`.
   read side.
 
 Stages 11 / 12 and the signal endpoints are unchanged. Details: [docs/RISK.md](docs/RISK.md).
+
+## Backtesting (Stage 13)
+
+`app/backtesting/` measures the existing rules on stored history; it never trades and never writes the production
+`signals` / `risk_assessments` tables. Its modules:
+
+* `replay.py` calls the production readers (`signals.inputs.gather`, `risk.inputs.gather`) and engines
+  (`signals.rules.score_for`, `risk.engine.assess`) at each bar close `t`. Point in time is guaranteed by the readers
+  themselves. Two documented modes change parameters only: `macro_mode` and `ai_mode`.
+* Only after all decisions exist does `service.load_market` read the period's candles and settled funding, for
+  outcomes.
+* `simulator.py` is pure Decimal trade simulation: next-open entries, gaps, stop-first on ambiguous bars unless 5m
+  bars resolve it, partial exits, time / end exits, assumed costs and funding.
+* `portfolio.py` runs one hypothetical account per segment and cost scenario: Stage 12.5 `size_position` with the
+  realized equity and the open risk, one position per symbol, concurrency, exposure and margin limits.
+* `metrics.py` and `analysis.py` compute the results: Wilson / bootstrap intervals, breakdowns, and a counterfactual
+  rule analysis in R.
+* `repository.py` stores runs append-only (migration 0011: `backtest_runs`, `backtest_decisions`,
+  `backtest_trades`), completed in one transaction and never updated.
+* `service.verify` re-hashes and re-computes; `verify_replay` re-runs.
+* `views.py`, `api.py` (read-only `/backtests/*`) and `__main__.py` (CLI with identical JSON; long runs report
+  progress and stop safely) are the read side.
+
+Details: [docs/BACKTESTING.md](docs/BACKTESTING.md).
