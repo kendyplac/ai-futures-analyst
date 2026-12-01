@@ -448,8 +448,8 @@ class Settings(BaseSettings):
             (bool(re.fullmatch(r"[a-z0-9][a-z0-9.\-]{2,63}", self.ai_model)),
              "ai_model must be a model id such as claude-opus-5-5"),
             (self.ai_model in PRICES_USD_PER_MTOK or len(given) == 2,
-             f"ai_model {self.ai_model!r} has no list price: set ai_price_input_usd_per_mtok and "
-             "ai_price_output_usd_per_mtok"),
+             (f"ai_model {self.ai_model!r} has no list price: set ai_price_input_usd_per_mtok and "
+              "ai_price_output_usd_per_mtok")),
             (prices_ok, "ai_price_*_usd_per_mtok must both be set (0 < price <= 1000) or both be empty"),
             (self.ai_effort_news in efforts and self.ai_effort_commentary in efforts,
              f"ai_effort_news / ai_effort_commentary must be one of {list(efforts)}"),

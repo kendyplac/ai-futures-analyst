@@ -7,6 +7,7 @@ Revises: 0007
 Create Date: 2026-11-30
 """
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0008"

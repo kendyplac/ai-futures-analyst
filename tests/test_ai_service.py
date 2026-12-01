@@ -264,3 +264,37 @@ def test_service_has_no_trading_dependencies():
             a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         assert not any(m.startswith(("app.signals", "app.risk", "app.paper_trading", "app.telegram")) for m in names), path
     assert service.DERIVATIVE_COMPONENTS == ("funding", "open_interest", "long_short", "liquidations", "price")
+
+
+# ------------------------------------------------------------------ boundaries (found by mutation testing)
+
+
+def test_budget_boundaries_are_exact(env):
+    from app.ai_analyst.budget import Budget
+
+    assert estimate_input_tokens(1001) == 501 and estimate_input_tokens(1000) == 500
+    s = settings(ai_max_input_chars=5000, ai_daily_token_budget=10_000, ai_daily_cost_budget_usd=10)
+    budget = Budget(s, env["repo"], T_AI)
+    assert budget.admit(input_chars=5000, max_tokens=4000) == (True, None)  # 2500 + 4000 <= 10000
+    assert budget.admit(input_chars=5001, max_tokens=256)[0] is False  # over the size cap by one character
+    exact = settings(ai_max_input_chars=20_000, ai_daily_token_budget=2500 + 4000)
+    assert Budget(exact, env["repo"], T_AI).admit(input_chars=5000, max_tokens=4000) == (True, None)
+    over = settings(ai_max_input_chars=20_000, ai_daily_token_budget=2500 + 4000 - 1)
+    assert "daily token budget" in Budget(over, env["repo"], T_AI).admit(input_chars=5000, max_tokens=4000)[1]
+
+
+def test_only_the_current_revision_of_an_item_is_classified(env):
+    from app.news.sources import SOURCES
+    from tests.news_helpers import item
+
+    news, source, seen = NewsRepository(env["engine"]), SOURCES["fed_press_all"], T_AI - timedelta(hours=2)
+    link = "https://www.federalreserve.gov/newsevents/pressreleases/synthetic-1.htm"
+    for i, title in enumerate(("Federal Reserve announces a synthetic BTC custody statement",
+                               "Federal Reserve announces a revised synthetic BTC custody statement")):
+        news.ingest(source, [item("fed_press_all", title, link=link)], seen_at=seen + timedelta(minutes=5 * i),
+                    story_window=timedelta(hours=48))
+    first = classify(env, FakeLLM(), limit=1)["items"][0]
+    picked = env["repo"].news_context([first["revision_id"]])[first["revision_id"]]
+    assert picked["revision"] == 2 and picked["title"].startswith("Federal Reserve announces a revised")
+    rest = classify(env, FakeLLM(), s=settings(ai_news_max_items_per_run=200, ai_max_requests_per_run=200), limit=200)
+    assert picked["item_id"] not in {i["item_id"] for i in rest["items"]}  # revision 1 is never selected

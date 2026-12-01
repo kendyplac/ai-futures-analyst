@@ -51,7 +51,7 @@ imported by everyone and import nothing from the app.
 | `derivatives` | Open interest, funding, liquidations, long/short ratio | `core`, `market_data`, `database` |
 | `news` | Collect news from approved official sources, dedupe, store revisions, rule-based analysis (Stage 8) | `core`, `config`, `database`, `market_data` (HTTP building blocks, OKX adapter) |
 | `macro` | Collect the official macro calendar, store revisions, rule-based taxonomy, event-risk windows and scores (Stage 9) | `core`, `config`, `database`, `news` (feed fetcher), `derivatives` (run limits, API helpers), `market_data` (HTTP building blocks, single-instance lock) |
-| `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs | `core`, `news`, `macro` |
+| `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs, cost limits and no trading authority (Stage 10) | `core`, `config`, `database`, `news`, `macro`, `derivatives` (overview, API helpers), `market_data` (candle repository, single-instance lock) |
 | `signals` | Feature aggregation, scoring, decision | all analysis modules |
 | `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
 | `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
@@ -270,3 +270,21 @@ collection (disabled unless `AFA_MACRO_ENABLED=true`); `views.py`, `api.py` (rea
 versioned `/macro/risk` contract for Stages 10-11) and `__main__.py` (CLI with identical JSON and an optional
 foreground loop under the existing `SingleInstanceLock`) are the read side. The Stage 7.5 overview contract and
 the derivatives analytics are unchanged. Nothing is scheduled. Details: [docs/MACRO.md](docs/MACRO.md).
+
+## AI analyst (Stage 10)
+
+`app/ai_analyst/` asks a language model (Claude, through the official `anthropic` SDK - the stage's only new
+dependency) to classify news and to write descriptive commentary; it has no trading authority and nothing imports it
+from a decision path. `llm.py` sends one Messages API request (structured outputs with the JSON schema of a Pydantic
+model, `effort`, a cached system block, the server-side refusal fallback) and turns every outcome into a result with
+a status, usage and request id. `schemas.py` defines outputs without any order, direction or probability field;
+`prompts.py` holds the versioned prompts (data as delimited, untrusted JSON). `guard.py` rejects trade instructions,
+price predictions and probability claims; `validate.py` checks quoted evidence and input paths against the inputs.
+`pricing.py` and `budget.py` estimate costs and admit a request only within the per-run, size, rolling daily-token and
+daily-cost limits on its worst case. `repository.py` stores requests (`ai_runs`), classifications and commentaries
+(migration 0008, additive) and reads them point-in-time by creation time. `service.py` runs the two jobs: news
+classification of Stage 8 revisions, and commentary from the Stage 7.5 overview, the Stage 8 news summary and the
+Stage 9 macro risk computed at one `as_of` (each isolated; old `as_of` refused because of the model's own knowledge).
+`views.py`, `api.py` (read-only `/ai/*`, never calls the model) and `__main__.py` (CLI; generation under a
+single-instance lock, `--dry-run` sends nothing) are the read side. The Stage 7.5 overview contract, news and macro
+are unchanged. Nothing is scheduled. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).

@@ -283,3 +283,35 @@ def test_cli_exit_codes_and_lock(client, capsys, monkeypatch):
     assert exc.value.code == 2
     monkeypatch.setattr("app.database.get_engine", lambda: None)
     assert cli.main(["status"]) == 2 and "AFA_DATABASE_URL is not set" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ comparison details (found by mutation testing)
+
+
+def test_agreement_is_computed_against_the_rule_analysis():
+    from app.ai_analyst.views import _agreement
+
+    rule = {"category": "delisting", "currencies": ["BTC", "ETH"]}
+    assert _agreement("delisting", ["BTC", "SOL"], rule) == {
+        "category": "agree", "assets_both": ["BTC"], "assets_model_only": ["SOL"], "assets_rules_only": ["ETH"]}
+    assert _agreement("listing", [], rule)["category"] == "disagree"
+    assert _agreement("listing", ["BTC"], None) == {"category": "no_rule_analysis", "assets_both": [],
+                                                    "assets_model_only": ["BTC"], "assets_rules_only": []}
+
+
+def test_a_later_revision_marks_the_classified_one_as_not_current(client):
+    from app.news.repository import NewsRepository
+    from app.news.sources import SOURCES
+    from tests.news_helpers import item
+
+    news = NewsRepository(client.engine)
+    link = "https://www.federalreserve.gov/newsevents/pressreleases/synthetic-2.htm"
+    news.ingest(SOURCES["fed_press_all"], [item("fed_press_all", "Synthetic release about BTC", link=link)],
+                seen_at=T_AI - timedelta(minutes=30), story_window=timedelta(hours=48))
+    produce(client, 1)
+    news.ingest(SOURCES["fed_press_all"], [item("fed_press_all", "Synthetic release about BTC, corrected", link=link)],
+                seen_at=T_AI + timedelta(minutes=30), story_window=timedelta(hours=48))
+    before = get(client, "/ai/news/classifications", as_of=iso(T_AI + timedelta(minutes=10)))["classifications"][0]
+    after = get(client, "/ai/news/classifications", as_of=iso(AFTER))["classifications"][0]
+    assert before["news"]["title"] == after["news"]["title"] == "Synthetic release about BTC"
+    assert (before["news"]["is_current_revision"], after["news"]["is_current_revision"]) == (True, False)

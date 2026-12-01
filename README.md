@@ -51,7 +51,12 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   explainable event-risk windows and scores; direction is always `unknown` - see
   [docs/MACRO.md](docs/MACRO.md). No AI, not signals, no price prediction.
 
-No trading logic, signals, AI or Telegram yet. The system never places orders.
+- **Stage 10 — AI analyst** (done): Claude (official Anthropic SDK) classifies news and writes descriptive
+  instrument commentary from the point-in-time Stage 7.5 / 8 / 9 inputs; schema-validated output, a content guard
+  (no trade instructions, predictions or probabilities), evidence checks, hard cost limits, off by default - see
+  [docs/AI_ANALYST.md](docs/AI_ANALYST.md). No trading authority, not signals.
+
+No trading logic, signals or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -498,3 +503,24 @@ Times are converted from US Eastern with exact DST handling; every result is as 
 (before / during / after an event, per importance, FOMC overridden) give `market_risk` and
 `crypto_volatility_risk` with every component and basis; direction is always `unknown`. `/macro/risk` is a
 versioned contract for later stages. Not a signal. Details: [docs/MACRO.md](docs/MACRO.md).
+
+## AI analyst (Stage 10)
+
+```bash
+alembic upgrade head                                   # migration 0008: AI tables
+python -m app.ai_analyst status                        # configuration, 24 h budget use, credentials (names only)
+python -m app.ai_analyst classify-news --dry-run       # the exact requests; nothing is sent
+export AFA_AI_ENABLED=true AFA_AI_API_KEY=...          # model requests are off by default
+python -m app.ai_analyst classify-news --limit 10      # classify recent news within the cost limits
+python -m app.ai_analyst commentary --symbol BTC-USDT-SWAP
+curl 'http://127.0.0.1:8000/ai/news/classifications?agreement=disagree'
+curl 'http://127.0.0.1:8000/ai/commentary/okx/BTC-USDT-SWAP'
+```
+
+Claude (default `claude-opus-5-5`) classifies Stage 8 news next to the deterministic rule analysis and writes
+descriptive commentary on one instrument from the Stage 7.5 overview, the Stage 8 news summary and the Stage 9 macro
+risk at one `as_of` (each component isolated). Outputs are validated (JSON schema + Pydantic), rejected if they
+contain trade instructions, price predictions or probability claims, and checked against their inputs; every request
+is stored with its tokens and estimated cost and admitted only within per-run, size, daily-token and daily-cost
+limits. The API is read-only and never calls the model; outputs are visible from their creation time. No trading
+authority, not a signal. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).
