@@ -8,7 +8,7 @@ Write commands (CLI only):
     python -m app.paper_trading loop --interval 300 --max-ticks 288 [--max-failures 3] [--no-collect]
     python -m app.paper_trading stop RUN_ID --reason "..."     # end the evaluation period (final)
 
-Read commands (identical JSON to ``GET /paper/...``):
+Read commands (identical JSON to ``GET /paper/...``; ``positions`` is ``GET /paper/runs/{id}/book``):
 
     python -m app.paper_trading status | health | ticks [--limit N]
     python -m app.paper_trading strategies | strategy VERSION | runs | run ID

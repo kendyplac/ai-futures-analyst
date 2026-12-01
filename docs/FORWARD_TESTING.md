@@ -37,7 +37,7 @@ AFA_DERIVATIVES_ENABLED=true python -m app.derivatives liquidations-start --symb
 # inspect (read-only; identical JSON to GET /paper/...)
 python -m app.paper_trading status                            # active runs, verdict, key metrics, health
 python -m app.paper_trading health                            # ticks, collection, freshness per series
-python -m app.paper_trading positions 1 --status all          # simulated positions with their events
+python -m app.paper_trading positions 1 --status all          # simulated positions + events (GET /paper/runs/1/book)
 python -m app.paper_trading trades 1 | metrics 1 | breakdown 1 | equity 1 | no-trade 1 | evaluation 1
 python -m app.paper_trading decisions 1 --outcome NO_TRADE --limit 20
 

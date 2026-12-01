@@ -59,7 +59,7 @@ def test_every_paper_route_is_read_only():
 
 @pytest.mark.parametrize("path,argv", [
     ("/paper/runs", ["runs"]), ("/paper/runs/{run}", ["run", "{run}"]),
-    ("/paper/runs/{run}/positions?status=all", ["positions", "{run}", "--status", "all"]),
+    ("/paper/runs/{run}/book?status=all", ["positions", "{run}", "--status", "all"]),
     ("/paper/runs/{run}/trades", ["trades", "{run}"]),
     ("/paper/runs/{run}/decisions?outcome=NO_TRADE&limit=3", ["decisions", "{run}", "--outcome", "NO_TRADE",
                                                              "--limit", "3"]),
@@ -89,7 +89,7 @@ def test_views_report_the_simulated_trade(client):
 def test_errors(client):
     assert client.get("/paper/runs/999").status_code == 404
     assert client.get("/paper/strategies/nope").status_code == 404
-    r = client.get(f"/paper/runs/{client.run}/positions?status=bogus")
+    r = client.get(f"/paper/runs/{client.run}/book?status=bogus")
     assert r.status_code == 422 and r.json()["error"]["category"] == "invalid_parameter"
     assert client.get(f"/paper/runs/{client.run}/decisions?outcome=MAYBE").status_code == 422
     assert client.post("/paper/runs").status_code == 405

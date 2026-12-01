@@ -69,9 +69,10 @@ def paper_run(engine: _DB, run_id: _ID) -> Any:
     return _run(engine, lambda e: v.run_view(e, run_id))
 
 
-@router.get("/runs/{run_id}/positions")
-def paper_positions(engine: _DB, run_id: _ID, status: Annotated[str | None, Query(max_length=16)] = None) -> Any:
-    """Simulated positions (default: open) with their append-only events."""
+@router.get("/runs/{run_id}/book")
+def paper_book(engine: _DB, run_id: _ID, status: Annotated[str | None, Query(max_length=16)] = None) -> Any:
+    """The SIMULATED book: paper positions (default: open) with their append-only events. Named ``book`` so no
+    route ever looks like an exchange position or order endpoint (guarded by the API safety tests)."""
     return _run(engine, lambda e: v.positions_view(e, run_id, status=status))
 
 
