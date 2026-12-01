@@ -246,6 +246,19 @@ class Settings(BaseSettings):
     signal_max_query_items: int = 20000
     # RESERVED (no deletion is implemented): only 0 (keep all history) is accepted.
     signal_retention_days: int = 0
+    # Short timeframes 5m / 15m (Stage 12, experimental, app.signals.scoring_intraday): stricter thresholds against noise.
+    signal_intraday_min_abs_score: int = 50
+    signal_intraday_min_agreement: float = 0.70
+    signal_intraday_min_coverage: float = 0.75
+    signal_intraday_min_quality: int = 65
+    signal_intraday_conflict_min: float = 0.5
+    signal_intraday_required_components: Annotated[list[str], NoDecode] = ["technical", "alignment"]
+    signal_intraday_require_macro_coverage: bool = True
+    signal_intraday_macro_block_level: str = "elevated"  # a scheduled event dwarfs a 5-minute pattern
+    signal_intraday_block_full_countertrend: bool = True  # both 1h and 4h against the signal: NO TRADE
+    signal_intraday_round_trip_fee_bps: float = 10.0  # ASSUMED taker fees entry + exit (not measured)
+    signal_intraday_cost_atr_multiple: float = 2.0  # ATR must be at least this many round-trip fees
+    signal_intraday_news_against_min: float = 0.5  # net news direction against the signal that counts as a caution
 
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
@@ -259,7 +272,7 @@ class Settings(BaseSettings):
         "stream_symbols", "stream_timeframes", "stream_channels", "scanner_timeframes",
         "scanner_allowed_conditions", "scanner_include_symbols", "scanner_exclude_symbols",
         "derivatives_long_short_symbols", "news_sources", "macro_sources", "signal_required_components",
-        mode="before",
+        "signal_intraday_required_components", mode="before",
     )
     @classmethod
     def _split_csv(cls, value):
@@ -481,6 +494,32 @@ class Settings(BaseSettings):
             (100 <= self.signal_max_query_items <= 200_000, "signal_max_query_items must be 100..200000"),
             (self.signal_retention_days == 0,
              "signal_retention_days is reserved (no deletion is implemented); only 0 is accepted"),
+            *self._signal_intraday_checks(),
+        ]
+
+    def _signal_intraday_checks(self) -> list[tuple[bool, str]]:
+        allowed = ("technical", "alignment", "derivatives", "news", "macro")
+        floats = (self.signal_intraday_min_agreement, self.signal_intraday_min_coverage, self.signal_intraday_conflict_min,
+                  self.signal_intraday_round_trip_fee_bps, self.signal_intraday_cost_atr_multiple,
+                  self.signal_intraday_news_against_min)
+        finite = all(math.isfinite(x) for x in floats)
+        req = self.signal_intraday_required_components
+        return [
+            (1 <= self.signal_intraday_min_abs_score <= 100, "signal_intraday_min_abs_score must be 1..100"),
+            (finite and 0 < self.signal_intraday_min_agreement <= 1, "signal_intraday_min_agreement must be > 0 and <= 1"),
+            (finite and 0 < self.signal_intraday_min_coverage <= 1, "signal_intraday_min_coverage must be > 0 and <= 1"),
+            (0 <= self.signal_intraday_min_quality <= 100, "signal_intraday_min_quality must be 0..100"),
+            (finite and 0 < self.signal_intraday_conflict_min <= 1, "signal_intraday_conflict_min must be > 0 and <= 1"),
+            (bool(req) and all(c in allowed for c in req) and len(set(req)) == len(req) and "technical" in req,
+             f"signal_intraday_required_components must be distinct values of {list(allowed)} and include technical"),
+            (self.signal_intraday_macro_block_level in ("elevated", "high", "critical"),
+             "signal_intraday_macro_block_level must be elevated, high or critical"),
+            (finite and 0 <= self.signal_intraday_round_trip_fee_bps <= 200,
+             "signal_intraday_round_trip_fee_bps must be 0..200"),
+            (finite and 0 <= self.signal_intraday_cost_atr_multiple <= 50,
+             "signal_intraday_cost_atr_multiple must be 0..50"),
+            (finite and 0 < self.signal_intraday_news_against_min <= 1,
+             "signal_intraday_news_against_min must be > 0 and <= 1"),
         ]
 
     def _ai_checks(self) -> list[tuple[bool, str]]:

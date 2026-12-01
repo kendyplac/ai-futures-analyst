@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.signals.repository import SignalRepository
-from app.signals.scoring import DECISIONS, MEANING, RULES, Params, rules_description
+from app.signals.rules import REGISTRY, description
+from app.signals.scoring import DECISIONS, MEANING
 from app.signals.service import verify
 
 MAX_HISTORY_SPAN = timedelta(days=366)
@@ -86,7 +87,7 @@ def signal_view(repo: SignalRepository, signal_id: int, *, as_of: datetime) -> d
         return None
     return {"as_of": as_of, "signal": {**_compact(s), "input_hash": s.input_hash, "params": s.params,
                                        "result": s.result, "inputs": s.inputs,
-                                       "verifiable": s.rules_version in RULES},
+                                       "verifiable": s.rules_version in REGISTRY},
             "meaning": MEANING, "limitations": LIMITATIONS}
 
 
@@ -103,7 +104,8 @@ def explanation_view(repo: SignalRepository, signal_id: int, *, as_of: datetime)
                                                          "evidence")}
                            for name, c in (r.get("components") or {}).items()},
             "cautions": r.get("cautions"), "no_trade_reasons": r.get("no_trade_reasons"), "params": s.params,
-            "meaning": MEANING}
+            **{k: r[k] for k in ("timeframe_alignment", "execution_costs", "experimental") if k in r},
+            "meaning": r.get("meaning") or MEANING}
 
 
 def verify_view(repo: SignalRepository, signal_id: int, *, as_of: datetime) -> dict[str, Any] | None:
@@ -111,5 +113,5 @@ def verify_view(repo: SignalRepository, signal_id: int, *, as_of: datetime) -> d
     return None if s is None else {"as_of": as_of, **verify(s)}
 
 
-def rules_view(settings: Any) -> dict[str, Any]:
-    return rules_description(Params.from_settings(settings))
+def rules_view(settings: Any, timeframe: str | None = None) -> dict[str, Any]:
+    return description(timeframe, settings)

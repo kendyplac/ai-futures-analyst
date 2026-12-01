@@ -1,5 +1,5 @@
-"""Point-in-time inputs of a signal (Stage 11): every component is read through the existing interfaces of its stage
-with ONE ``as_of``, isolated from the others, and reduced to the fields the scorer uses. The result is the snapshot that
+"""Point-in-time inputs of a signal (Stage 11; short timeframes Stage 12): every component is read through the
+existing interfaces of its stage with ONE ``as_of``, isolated from the others, and reduced to the fields the scorer uses. The result is the snapshot that
 is stored with the signal and from which it can be re-computed. Nothing is recomputed here and nothing is invented:
 a missing or failing component is recorded as such.
 
@@ -8,8 +8,14 @@ a missing or failing component is recorded as such.
   higher one. The
   Stage 5 ``AnalysisEngine`` itself always reads the latest candles, so it is not used: this keeps the analysis
   point-in-time without changing Stage 5;
-* derivatives - the Stage 7.5 ``overview_view`` at ``as_of`` (its own knowledge rules: values available by then, candles
-  by market time once ended);
+* technical, 5m / 15m (Stage 12) - the same Stage 5 analysis on the short timeframe plus its context timeframes (5m:
+  15m, 1h, 4h; 15m: 1h, 4h), each from its own candles closed by ``as_of`` (a higher timeframe contributes its last
+  CLOSED candle, never the forming one); the short timeframe also records data gaps, ATR %, volume state and recent
+  range breakouts with their volume confirmation;
+* derivatives - the Stage 7.5 ``overview_view`` at ``as_of`` with the signal's own bar size (its own knowledge rules:
+  values available by then, candles by market time once ended); 5m / 15m also record the open-interest change at that
+  resolution. Stage 7.5 verifies price vs open interest only for 1H, 4H and 1Dutc, so for 5m / 15m it reports
+  UNSUPPORTED - recorded as such, never replaced by hourly data;
 * news - the Stage 8 ``items_view`` for the currency over the last ``signal_news_hours``, plus a coverage check: was any
   new item (any source) first seen within ``signal_news_coverage_hours`` before ``as_of``? (the point-in-time evidence
   that collection was running; without it the absence of news means nothing);
@@ -28,6 +34,13 @@ from app.market_data.timeframes import Timeframe
 # signal timeframe (OKX bar) -> (analysis timeframe, higher timeframe, price/OI horizon)
 TIMEFRAMES: dict[str, tuple[Timeframe, Timeframe, str]] = {"1H": (Timeframe.H1, Timeframe.H4, "4h"),
                                                           "4H": (Timeframe.H4, Timeframe.D1, "24h")}
+# Stage 12 short timeframes: the primary analysis timeframe, the context timeframes (label, timeframe) whose trends are
+# compared with it, and the price/OI horizon of the Stage 7.5 overview (12 bars of 5m, 4 bars of 15m).
+INTRADAY: dict[str, dict[str, Any]] = {
+    "5m": {"primary": Timeframe.M5, "context": (("15m", Timeframe.M15), ("1h", Timeframe.H1), ("4h", Timeframe.H4)),
+           "horizon": "1h"},
+    "15m": {"primary": Timeframe.M15, "context": (("1h", Timeframe.H1), ("4h", Timeframe.H4)), "horizon": "1h"},
+}
 AI_WINDOW = timedelta(hours=24)
 COMMENTARY_MAX_INPUT_AGE = timedelta(hours=6)
 CANDLES = 1000  # the Stage 5 default: enough for every indicator to converge
@@ -40,11 +53,18 @@ def _error(exc: Exception) -> dict[str, Any]:
     return {"status": "error", "error": f"{category}: {type(exc).__name__}: {exc}"[:240]}
 
 
-def _analysis(rows: list[Any], tf: Timeframe, as_of: datetime) -> dict[str, Any]:
+def _analyze(rows: list[Any], tf: Timeframe, as_of: datetime) -> dict[str, Any]:
     from app.technical_analysis.engine import analyze_series
     from app.technical_analysis.series import build_series
 
-    r = analyze_series(build_series(rows, tf, now=as_of), as_of)
+    return analyze_series(build_series(rows, tf, now=as_of), as_of)
+
+
+def _analysis(rows: list[Any], tf: Timeframe, as_of: datetime) -> dict[str, Any]:
+    return _compact(_analyze(rows, tf, as_of), tf)
+
+
+def _compact(r: dict[str, Any], tf: Timeframe) -> dict[str, Any]:
     ind = r.get("indicators") or {}
     macd = ind.get("macd_12_26_9") or {}
     out = {"timeframe": tf.value, "status": r["status"], "freshness": r.get("freshness"),
@@ -61,6 +81,45 @@ def _analysis(rows: list[Any], tf: Timeframe, as_of: datetime) -> dict[str, Any]
             "adx_14": {"value": ind["adx_14"]["value"], "status": ind["adx_14"]["status"]},
             "volatility_state": r["volatility"]["state"], "structure": r["structure"]["structure"],
             "states": r.get("states")}
+
+
+def _intraday_analysis(rows: list[Any], tf: Timeframe, as_of: datetime) -> dict[str, Any]:
+    """The 1H/4H compact analysis plus what short timeframes need: data gaps, ATR as % of price, volume state and the
+    recent range breakouts with their volume confirmation (all from the same Stage 5 result)."""
+    r = _analyze(rows, tf, as_of)
+    out = _compact(r, tf)
+    dq = r.get("data_quality") or {}
+    out["data_quality"] = {"missing_candles": dq.get("missing_candles"), "gaps": len(dq.get("gaps") or []),
+                           "excluded_before_last_gap": dq.get("excluded_before_last_gap")}
+    if r["status"] in ("NO_DATA", "INSUFFICIENT_DATA"):
+        return out
+    out["atr_percent"] = r["volatility"].get("atr_percent_of_price")
+    out["volume_state"] = r["volume"]["state"]
+    out["relative_volume_last_candle"] = r["volume"].get("relative_volume_last_candle")
+    out["breakouts"] = [{"type": e["type"], "time": e["time"], "volume_above_average": e["volume_above_average"]}
+                        for e in (r.get("structure") or {}).get("events") or []]
+    return out
+
+
+def technical_intraday(engine: Any, *, exchange: str, symbol: str, timeframe: str, as_of: datetime) -> dict[str, Any]:
+    """The short-timeframe analysis and its context timeframes, each from candles CLOSED by ``as_of`` only (a higher
+    timeframe uses its last closed candle - never the still-forming one)."""
+    from app.market_data.repository import CandleRepository
+
+    cfg = INTRADAY[timeframe]
+    repo = CandleRepository(engine)
+    out: dict[str, Any] = {"status": "available", "context": {}}
+    for key, tf in (("primary", cfg["primary"]), *cfg["context"]):
+        try:
+            rows = repo.get_candles(exchange, symbol, tf, limit=CANDLES, end=as_of - tf.delta)
+            value = _intraday_analysis(rows, tf, as_of) if key == "primary" else _analysis(rows, tf, as_of)
+        except Exception as exc:  # noqa: BLE001 - isolated: recorded, the other parts still count
+            value = {"timeframe": tf.value, "status": "ERROR", "error": _error(exc)["error"]}
+        if key == "primary":
+            out["primary"] = value
+        else:
+            out["context"][key] = value
+    return out
 
 
 def technical(engine: Any, *, exchange: str, symbol: str, timeframe: str, as_of: datetime) -> dict[str, Any]:
@@ -87,7 +146,7 @@ def derivatives(engine: Any, settings: Any, *, exchange: str, symbol: str, timef
     from app.derivatives.repository import DerivativesRepository
     from app.market_data.repository import CandleRepository
 
-    horizon = TIMEFRAMES[timeframe][2]
+    horizon = TIMEFRAMES[timeframe][2] if timeframe in TIMEFRAMES else INTRADAY[timeframe]["horizon"]
     ov = exact_json(overview_view(DerivativesRepository(engine), CandleRepository(engine), settings, exchange=exchange,
                                   symbol=symbol, as_of=as_of, timeframe=timeframe))
     comps = ov["components"]
@@ -100,7 +159,14 @@ def derivatives(engine: Any, settings: Any, *, exchange: str, symbol: str, timef
 
     po, fu, ls, lq = result("price", horizon), result("funding", "24h"), result("long_short", "24h"), \
         result("liquidations", "1h")
+    extra: dict[str, Any] = {}
+    if timeframe in INTRADAY:  # short timeframes also record the open-interest change at their own resolution
+        oi = result("open_interest", horizon)
+        extra["open_interest"] = {"status": oi.get("status"), "reason": oi.get("reason"), "period": timeframe,
+                                  "change_percent": (oi.get("change") or {}).get("percent"),
+                                  "direction": (oi.get("change") or {}).get("direction")}
     return {
+        **extra,
         "status": "available", "horizon": horizon, "data_quality": ov["data_quality"],
         "price_oi": {"status": po.get("status"), "reason": po.get("reason"), "combination": po.get("combination"),
                      "note": po.get("note"),
@@ -191,7 +257,8 @@ def gather(engine: Any, settings: Any, *, exchange: str, symbol: str, timeframe:
 
     currency = symbol.split("-")[0]
     readers = {
-        "technical": lambda: technical(engine, exchange=exchange, symbol=symbol, timeframe=timeframe, as_of=as_of),
+        "technical": lambda: (technical_intraday if timeframe in INTRADAY else technical)(
+            engine, exchange=exchange, symbol=symbol, timeframe=timeframe, as_of=as_of),
         "derivatives": lambda: derivatives(engine, settings, exchange=exchange, symbol=symbol, timeframe=timeframe,
                                            as_of=as_of),
         "news": lambda: news(engine, settings, currency=currency, as_of=as_of),

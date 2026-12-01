@@ -30,14 +30,22 @@ def settings(**overrides) -> Settings:
 
 
 def seed_candles(engine, slope: float, *, last_end: datetime = AS_OF, symbol: str = SYM, n1h: int = 900,
-                 n4h: int = 900, n1d: int = 400) -> None:
-    """Trending candles on 1h, 4h and 1d that END at ``last_end`` (the last one closes 1 ms before it)."""
+                 n4h: int = 900, n1d: int = 400, intraday: bool = False, slopes: dict | None = None) -> None:
+    """Trending candles on 1h, 4h and 1d (and 5m / 15m with ``intraday``) that END at ``last_end`` (the last one
+    closes 1 ms before it). ``slopes`` overrides the per-bar slope of single timeframes, e.g. {Timeframe.H4: -12}."""
     repo = CandleRepository(engine)
-    for tf, n, s in ((Timeframe.H1, n1h, slope), (Timeframe.H4, n4h, slope * 4), (Timeframe.D1, n1d, slope * 24)):
+    plan = [(Timeframe.H1, n1h, slope), (Timeframe.H4, n4h, slope * 4), (Timeframe.D1, n1d, slope * 24)]
+    if intraday:
+        plan = [(Timeframe.M5, 900, slope / 12), (Timeframe.M15, 900, slope / 4), *plan]
+    for tf, n, s in plan:
+        s = (slopes or {}).get(tf, s)
         end = tf.floor(last_end)  # daily candles end at midnight
         start = end - tf.delta * n
-        closes = trend_closes(n, s, base=60000.0, wave=40.0 * (1 if tf == Timeframe.H1 else 2), period=12)
-        repo.save_candles(candles_from_closes(closes, tf, start=start, symbol=symbol, spread=5.0))
+        short = tf in (Timeframe.M5, Timeframe.M15)
+        wave = 40.0 if tf == Timeframe.H1 else (30.0 if short else 80.0)
+        closes = trend_closes(n, s, base=60000.0, wave=wave, period=12)
+        # short timeframes get a realistic bar range (ATR around 0.3 % of price) so the cost floor can be passed
+        repo.save_candles(candles_from_closes(closes, tf, start=start, symbol=symbol, spread=90.0 if short else 5.0))
 
 
 def seed_open_interest(engine, values: list[float], *, last_end: datetime = AS_OF, symbol: str = SYM,

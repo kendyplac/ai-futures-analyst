@@ -1,4 +1,5 @@
-"""Read-only signals API (Stage 11). Reads stored signals only - generation is a separate operation (the CLI).
+"""Read-only signals API (Stages 11-12; timeframes 5m, 15m, 1H, 4H). Reads stored signals only - generation is a
+separate operation (the CLI).
 
 Conventions are the earlier APIs' (``_error`` envelope, exact JSON, ``as_of`` with a timezone and never in the future,
 503 without a database). A signal exists for an ``as_of`` only from its creation.
@@ -30,7 +31,7 @@ from app.signals.views import (
 
 router = APIRouter(prefix="/signals", tags=["signals"])
 _AS_OF = Query(description="ISO time with timezone; default now; never in the future")
-_Timeframe = Annotated[str | None, Query(max_length=4, description="1H or 4H")]
+_Timeframe = Annotated[str | None, Query(max_length=4, description="5m, 15m, 1H or 4H (1h / 4h accepted)")]
 _ID = Annotated[int, Path(ge=1)]
 
 
@@ -107,9 +108,14 @@ def signals_history(
 
 
 @router.get("/rules")
-def signals_rules() -> Any:
-    """The current rules version, weights, caution penalties and thresholds (what a new signal would use)."""
-    return JSONResponse(content=exact_json(rules_view(get_settings())))
+def signals_rules(timeframe: _Timeframe = None) -> Any:
+    """The rules a new signal would use: version, weights, caution penalties and thresholds (default: the 1H / 4H
+    rules; ``timeframe=5m`` or ``15m``: the experimental short-timeframe rules)."""
+    try:
+        tf = check_timeframe(timeframe) if timeframe else None
+    except InvalidRequest as exc:
+        return _error(422, exc.category, str(exc))
+    return JSONResponse(content=exact_json(rules_view(get_settings(), tf)))
 
 
 @router.get("/{signal_id}")

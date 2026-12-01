@@ -257,8 +257,9 @@ def test_invalid_generation_requests(client):
         assert exc.value.category == category
     with pytest.raises(InvalidRequest, match="at most"):
         parse_symbols(",".join(f"A{i}-USDT-SWAP" for i in range(3)), settings(signal_max_symbols_per_run=2))
-    with pytest.raises(InvalidRequest, match="timeframe"):
-        run(client, timeframe="15m")
+    for bad in ("30m", "1M", "1d", "15M"):  # 15m / 5m are valid since Stage 12; OKX "1M" is a month
+        with pytest.raises(InvalidRequest, match="timeframe"):
+            run(client, timeframe=bad)
     with pytest.raises(InvalidRequest, match="future"):
         run(client, as_of=CREATED + timedelta(hours=1))
     assert parse_symbols("btc-usdt-swap, BTC-USDT-SWAP", client.settings) == [SYM]

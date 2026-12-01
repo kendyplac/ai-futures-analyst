@@ -1,4 +1,6 @@
-"""Signals CLI (Stage 11). One-shot commands; nothing is scheduled, nothing is traded.
+"""Signals CLI (Stages 11-12). One-shot commands; nothing is scheduled, nothing is traded.
+
+Timeframes: 5m, 15m (Stage 12, experimental short-timeframe rules), 1H, 4H (Stage 11 rules); 1h / 4h are accepted.
 
     python -m app.signals generate --symbols BTC-USDT-SWAP,ETH-USDT-SWAP [--timeframe 1H] [--as-of ISO] [--dry-run]
     python -m app.signals latest [--symbols A,B] [--timeframe 1H] [--as-of ISO]
@@ -7,7 +9,7 @@
     python -m app.signals show ID [--as-of ISO]
     python -m app.signals explain ID [--as-of ISO]
     python -m app.signals verify ID [--as-of ISO]
-    python -m app.signals rules
+    python -m app.signals rules [--timeframe 5m]
 
 ``generate`` reads the stored data (no network) at one ``as_of``, scores it and stores the signals (``--dry-run``: only
 prints them). All other commands only read and print the same JSON as the matching ``GET /signals/...`` route.
@@ -25,8 +27,8 @@ from typing import Any
 from app.config import get_settings
 from app.core.logging import configure_logging
 from app.derivatives.api import exact_json
-from app.signals.inputs import TIMEFRAMES
 from app.signals.repository import QueryTooLarge, SignalRepository
+from app.signals.rules import TIMEFRAMES, normalize_timeframe
 from app.signals.service import InvalidRequest, check_timeframe, generate, parse_symbols
 from app.signals.views import (
     ParamError,
@@ -50,6 +52,13 @@ def _iso(text: str) -> datetime:
     return value.astimezone(UTC)
 
 
+def _timeframe(text: str) -> str:
+    canonical = normalize_timeframe(text)
+    if canonical is None:
+        raise argparse.ArgumentTypeError(f"timeframe must be one of {list(TIMEFRAMES)} (1h / 4h accepted)")
+    return canonical
+
+
 def _dump(obj: Any) -> str:
     return json.dumps(exact_json(obj), indent=2)
 
@@ -59,16 +68,16 @@ def _parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate", help="score the stored data at one as_of and store the signals")
     g.add_argument("--symbols", required=True, help="comma-separated OKX USDT perpetuals")
-    g.add_argument("--timeframe", default="1H", choices=list(TIMEFRAMES))
+    g.add_argument("--timeframe", default="1H", type=_timeframe, help="5m, 15m, 1H or 4H (default 1H)")
     g.add_argument("--as-of", type=_iso, help="default now; never in the future")
     g.add_argument("--dry-run", action="store_true", help="print the signals with their inputs; store nothing")
     lt = sub.add_parser("latest", help="newest signal per instrument, as GET /signals/latest")
     lt.add_argument("--symbols")
-    lt.add_argument("--timeframe", choices=list(TIMEFRAMES))
+    lt.add_argument("--timeframe", type=_timeframe)
     lt.add_argument("--as-of", type=_iso)
     h = sub.add_parser("history", help="signals of one instrument, as GET /signals/history")
     h.add_argument("--symbol", required=True)
-    h.add_argument("--timeframe", choices=list(TIMEFRAMES))
+    h.add_argument("--timeframe", type=_timeframe)
     h.add_argument("--start", type=_iso)
     h.add_argument("--end", type=_iso)
     h.add_argument("--decision")
@@ -81,7 +90,8 @@ def _parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("signal_id", type=int)
         p.add_argument("--as-of", type=_iso)
-    sub.add_parser("rules", help="current rules and thresholds, as GET /signals/rules")
+    ru = sub.add_parser("rules", help="current rules and thresholds, as GET /signals/rules")
+    ru.add_argument("--timeframe", type=_timeframe, help="5m / 15m: the short-timeframe rules")
     return ap
 
 
@@ -91,7 +101,7 @@ def main(argv: list[str] | None = None, *, engine: Any = None,
     settings = get_settings()
     configure_logging(settings.log_level)
     if args.cmd == "rules":
-        print(_dump(rules_view(settings)))
+        print(_dump(rules_view(settings, args.timeframe)))
         return 0
     if engine is None:
         from app.database import get_engine
