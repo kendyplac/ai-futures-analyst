@@ -648,3 +648,51 @@ class Signal(Base):
     inputs: Mapped[dict] = mapped_column(JSON, nullable=False)
     params: Mapped[dict] = mapped_column(JSON, nullable=False)
     result: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class RiskAssessment(Base):
+    """One risk assessment (Stage 12.5) of one stored signal at ``as_of``, computed at ``created_at``: the proposed
+    stop, mathematical targets, the reward/risk after assumed fees, the vetoes and - only with explicitly supplied
+    account inputs - a position size. Append-only and immutable: the input snapshot, the parameters and the rules
+    version are stored with it, so it can be re-computed and verified. The signal row is never modified. Analysis
+    only: nothing is traded."""
+
+    __tablename__ = "risk_assessments"
+    __table_args__ = (
+        Index("ix_risk_assessments_signal", "signal_id", "id"),
+        Index("ix_risk_assessments_instrument_as_of", "exchange", "symbol", "timeframe", "as_of", "id"),
+        Index("ix_risk_assessments_created", "created_at", "id"),
+        CheckConstraint("decision IN ('APPROVED', 'REDUCED', 'REJECTED', 'NO_TRADE')", name="decision_valid"),
+        CheckConstraint("signal_decision IN ('LONG', 'SHORT', 'NO_TRADE')", name="signal_decision_valid"),
+        CheckConstraint("direction IS NULL OR direction IN ('LONG', 'SHORT')", name="direction_valid"),
+        CheckConstraint("as_of >= signal_as_of", name="assessed_after_signal"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    signal_id: Mapped[int] = mapped_column(_ID, ForeignKey("signals.id"), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    signal_decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    direction: Mapped[str | None] = mapped_column(String(8), nullable=True)  # null: the signal has no direction
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)  # the assessment time
+    signal_as_of: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    rules_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    entry_reference: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)
+    stop_loss: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)
+    stop_distance: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)
+    take_profits: Mapped[list] = mapped_column(JSON, nullable=False)  # name, ratio, price, reward/risk (+ after fees)
+    # as explicitly supplied; SQL NULL (not JSON 'null') when nothing was supplied
+    sizing_inputs: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    sizing: Mapped[dict] = mapped_column(JSON, nullable=False)
+    quantity: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)  # base-asset units
+    notional: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)
+    leverage: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)  # as supplied
+    margin_estimate: Mapped[Decimal | None] = mapped_column(ExactDecimal(38, 18), nullable=True)
+    block_reasons: Mapped[list] = mapped_column(JSON, nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    inputs: Mapped[dict] = mapped_column(JSON, nullable=False)
+    params: Mapped[dict] = mapped_column(JSON, nullable=False)
+    result: Mapped[dict] = mapped_column(JSON, nullable=False)

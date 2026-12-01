@@ -14,8 +14,18 @@ import re
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.risk.engine import (
+    DEFAULT_MAX_ATR_PERCENT,
+    DEFAULT_MAX_SIGNAL_AGE_BARS,
+    DEFAULT_MAX_STOP_PERCENT,
+    DEFAULT_MIN_REWARD_RISK,
+    DEFAULT_MIN_STOP_PERCENT,
+    DEFAULT_STOP_ATR_MULTIPLE,
+    DEFAULT_TAKE_PROFIT_RATIOS,
+)
 
 SUPPORTED_TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
 
@@ -260,6 +270,39 @@ class Settings(BaseSettings):
     signal_intraday_cost_atr_multiple: float = 2.0  # ATR must be at least this many round-trip fees
     signal_intraday_news_against_min: float = 0.5  # net news direction against the signal that counts as a caution
 
+    # Risk management (Stage 12.5, app.risk, rules risk-rules-1). GENERAL ENGINE DEFAULTS - editorial, not optimised,
+    # NOT backtested. Per-timeframe settings are JSON objects keyed 5m / 15m / 1H / 4H (1h / 4h accepted); a partial
+    # object overrides only the timeframes it names.
+    risk_stop_atr_multiple: dict[str, float] = dict(DEFAULT_STOP_ATR_MULTIPLE)
+    risk_min_stop_percent: dict[str, float] = dict(DEFAULT_MIN_STOP_PERCENT)
+    risk_max_stop_percent: dict[str, float] = dict(DEFAULT_MAX_STOP_PERCENT)
+    risk_max_atr_percent: dict[str, float] = dict(DEFAULT_MAX_ATR_PERCENT)  # above: excessive volatility, rejected
+    risk_take_profit_ratios: dict[str, list[float]] = {k: list(v) for k, v in DEFAULT_TAKE_PROFIT_RATIOS.items()}
+    risk_min_reward_risk: dict[str, float] = dict(DEFAULT_MIN_REWARD_RISK)  # best target, after the assumed fees
+    risk_max_signal_age_bars: dict[str, int] = dict(DEFAULT_MAX_SIGNAL_AGE_BARS)
+    risk_round_trip_fee_bps: float = 10.0  # ASSUMED entry + exit fees (not measured)
+    risk_min_signal_quality: int = 60
+    risk_min_signal_coverage: float = 0.75
+    risk_macro_block_level: str = "high"
+    risk_require_macro_coverage: bool = True  # unknown event risk rejects (fail closed)
+    risk_funding_caution_8h: float = 0.0005
+    risk_funding_veto_8h: float = 0.0015
+    risk_min_candles: int = 100
+    risk_require_sizing: bool = False  # true: no approval without a position size (account inputs required)
+    risk_max_risk_percent: float = 1.0  # the most a supplied risk % may be; never a default risk %
+    risk_max_leverage: float = 3.0
+    risk_max_exposure_percent: float = 200.0  # notional as % of account equity
+    risk_max_aggregate_risk_percent: float = 3.0  # with a supplied open risk %
+    risk_structure_max_age_bars: int = 50
+    risk_structure_buffer_atr: float = 0.25
+    risk_structure_max_atr: float = 3.0
+    risk_max_signals_per_run: int = 50
+    risk_max_query_items: int = 20000
+    # USER-SUPPLIED ACCOUNT PREFERENCES (optional; unset: give them per assessment). The account equity is never
+    # configured - it is supplied with each assessment only.
+    risk_account_risk_percent: float | None = None
+    risk_account_leverage: float | None = None
+
     request_timeout_seconds: float = 10.0
     retry_max_attempts: int = 4  # retries after the first attempt
     retry_backoff_base_seconds: float = 1.0
@@ -299,6 +342,21 @@ class Settings(BaseSettings):
         if bad or not value:
             raise ValueError(f"unsupported timeframes {bad}; allowed: {SUPPORTED_TIMEFRAMES}")
         return list(dict.fromkeys(value))
+
+    @field_validator("risk_stop_atr_multiple", "risk_min_stop_percent", "risk_max_stop_percent",
+                     "risk_max_atr_percent", "risk_take_profit_ratios", "risk_min_reward_risk",
+                     "risk_max_signal_age_bars")
+    @classmethod
+    def _risk_per_timeframe(cls, value: dict, info: ValidationInfo) -> dict:
+        aliases = {"5m": "5m", "15m": "15m", "1H": "1H", "1h": "1H", "4H": "4H", "4h": "4H"}
+        bad = [k for k in value if k not in aliases]
+        if bad:
+            raise ValueError(f"unknown timeframes {bad}; allowed: 5m, 15m, 1H, 4H (1h / 4h accepted)")
+        normalized = {aliases[k]: v for k, v in value.items()}
+        if len(normalized) != len(value):
+            raise ValueError("a timeframe is given twice (e.g. 1h and 1H)")
+        default = cls.model_fields[info.field_name].default
+        return {**default, **normalized}
 
     @field_validator("history_lookback_days")
     @classmethod
@@ -464,6 +522,7 @@ class Settings(BaseSettings):
         checks.extend(self._macro_checks())
         checks.extend(self._ai_checks())
         checks.extend(self._signal_checks())
+        checks.extend(self._risk_checks())
         errors = [msg for ok, msg in checks if not ok]
         if errors:
             raise ValueError("; ".join(errors))
@@ -520,6 +579,57 @@ class Settings(BaseSettings):
              "signal_intraday_cost_atr_multiple must be 0..50"),
             (finite and 0 < self.signal_intraday_news_against_min <= 1,
              "signal_intraday_news_against_min must be > 0 and <= 1"),
+        ]
+
+    def _risk_checks(self) -> list[tuple[bool, str]]:
+        tfs = ("5m", "15m", "1H", "4H")
+        floats = [self.risk_round_trip_fee_bps, self.risk_min_signal_coverage, self.risk_funding_caution_8h,
+                  self.risk_funding_veto_8h, self.risk_max_risk_percent, self.risk_max_leverage,
+                  self.risk_max_exposure_percent, self.risk_max_aggregate_risk_percent, self.risk_structure_buffer_atr,
+                  self.risk_structure_max_atr, *[x for x in (self.risk_account_risk_percent, self.risk_account_leverage)
+                                                 if x is not None]]
+        for name in ("risk_stop_atr_multiple", "risk_min_stop_percent", "risk_max_stop_percent", "risk_max_atr_percent",
+                     "risk_min_reward_risk"):
+            floats.extend(getattr(self, name).values())
+        floats.extend(r for v in self.risk_take_profit_ratios.values() for r in v)
+        finite = all(not isinstance(x, bool) and math.isfinite(x) for x in floats)
+        ratios = self.risk_take_profit_ratios
+        return [
+            (finite, "risk numeric settings must be finite numbers"),
+            (all(0.5 <= self.risk_stop_atr_multiple[t] <= 10 for t in tfs), "risk_stop_atr_multiple must be 0.5..10"),
+            (all(0 < self.risk_min_stop_percent[t] < self.risk_max_stop_percent[t] <= 50 for t in tfs),
+             "risk_min_stop_percent must be > 0 and below risk_max_stop_percent (<= 50) for every timeframe"),
+            (all(0 < self.risk_max_atr_percent[t] <= 50 for t in tfs), "risk_max_atr_percent must be > 0 and <= 50"),
+            (all(1 <= len(ratios[t]) <= 5 and all(0 < r <= 20 for r in ratios[t])
+                 and all(a < b for a, b in zip(ratios[t], ratios[t][1:], strict=False)) for t in tfs),
+             "risk_take_profit_ratios: 1..5 increasing ratios, each > 0 and <= 20, per timeframe"),
+            (all(0 <= self.risk_min_reward_risk[t] <= 10 for t in tfs), "risk_min_reward_risk must be 0..10"),
+            (all(isinstance(self.risk_max_signal_age_bars[t], int) and 1 <= self.risk_max_signal_age_bars[t] <= 10
+                 for t in tfs), "risk_max_signal_age_bars must be 1..10"),
+            (finite and 0 <= self.risk_round_trip_fee_bps <= 200, "risk_round_trip_fee_bps must be 0..200"),
+            (0 <= self.risk_min_signal_quality <= 100, "risk_min_signal_quality must be 0..100"),
+            (finite and 0 < self.risk_min_signal_coverage <= 1, "risk_min_signal_coverage must be > 0 and <= 1"),
+            (self.risk_macro_block_level in ("elevated", "high", "critical"),
+             "risk_macro_block_level must be elevated, high or critical"),
+            (finite and 0 < self.risk_funding_caution_8h < self.risk_funding_veto_8h <= 0.01,
+             "risk funding limits: 0 < risk_funding_caution_8h < risk_funding_veto_8h <= 0.01"),
+            (30 <= self.risk_min_candles <= 1000, "risk_min_candles must be 30..1000"),
+            (finite and 0 < self.risk_max_risk_percent <= 5, "risk_max_risk_percent must be > 0 and <= 5"),
+            (finite and 1 <= self.risk_max_leverage <= 20, "risk_max_leverage must be 1..20"),
+            (finite and 1 <= self.risk_max_exposure_percent <= 2000, "risk_max_exposure_percent must be 1..2000"),
+            (finite and self.risk_max_risk_percent <= self.risk_max_aggregate_risk_percent <= 20,
+             "risk_max_aggregate_risk_percent must be risk_max_risk_percent..20"),
+            (5 <= self.risk_structure_max_age_bars <= 500, "risk_structure_max_age_bars must be 5..500"),
+            (finite and 0 <= self.risk_structure_buffer_atr <= 2, "risk_structure_buffer_atr must be 0..2"),
+            (finite and 0.5 <= self.risk_structure_max_atr <= 10, "risk_structure_max_atr must be 0.5..10"),
+            (1 <= self.risk_max_signals_per_run <= 200, "risk_max_signals_per_run must be 1..200"),
+            (100 <= self.risk_max_query_items <= 200000, "risk_max_query_items must be 100..200000"),
+            (self.risk_account_risk_percent is None or (finite and 0 < self.risk_account_risk_percent
+                                                        <= self.risk_max_risk_percent),
+             "risk_account_risk_percent must be > 0 and <= risk_max_risk_percent (or unset)"),
+            (self.risk_account_leverage is None or (finite and 1 <= self.risk_account_leverage
+                                                    <= self.risk_max_leverage),
+             "risk_account_leverage must be 1..risk_max_leverage (or unset)"),
         ]
 
     def _ai_checks(self) -> list[tuple[bool, str]]:
