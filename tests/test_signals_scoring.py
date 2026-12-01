@@ -311,3 +311,45 @@ def test_invalid_settings(overrides, message):
 
     with pytest.raises(ValidationError, match=message):
         settings(**overrides)
+
+
+# ------------------------------------------------------------------ exact boundaries (found by mutation testing)
+
+
+def test_thresholds_are_inclusive_where_documented():
+    base = score(inputs(), P)  # LONG 80, coverage 1, agreement 1, quality 100
+    assert score(inputs(), Params(min_abs_score=80))["decision"] == "LONG"  # |score| >= threshold passes
+    assert rules(score(inputs(), Params(min_abs_score=81))) == ["score_below_threshold"]
+    news_missing = inputs(**{"news.coverage_ok": False})  # coverage 0.8
+    assert score(news_missing, Params(min_coverage=0.8))["decision"] == "LONG"
+    assert rules(score(news_missing, Params(min_coverage=0.81))) == ["coverage_below_minimum"]
+    bearish = inputs(**{"news.items": [news_item("bearish", (100, 100, 100, 100))]})  # agreement 0.8, quality 80
+    assert score(bearish, Params(min_agreement=0.8, conflict_min=1.01))["decision"] == "LONG"
+    assert rules(score(bearish, Params(min_agreement=0.81, conflict_min=1.01))) == ["factors_disagree"]
+    assert score(bearish, Params(min_quality=80, conflict_min=1.01))["decision"] == "LONG"
+    assert rules(score(bearish, Params(min_quality=81, conflict_min=1.01))) == ["quality_below_minimum"]
+    assert rules(score(bearish, Params(conflict_min=1.0))) == ["conflicting_factor"]  # |-1.0| >= 1.0 blocks
+    weaker = inputs(**{"news.items": [news_item("bearish")]})  # news -0.72
+    assert rules(score(weaker, Params(conflict_min=0.72))) == ["conflicting_factor"]
+    assert score(weaker, Params(conflict_min=0.73))["decision"] == "LONG"
+    assert base["decision"] == "LONG"
+
+
+def test_caution_boundaries_are_inclusive():
+    def cautions(**change):
+        return [c["rule"] for c in score(inputs(**change), P)["cautions"]]
+
+    assert cautions(**{"derivatives.funding.rate_8h_equivalent": "0.0005"}) == ["funding_crowded"]
+    assert cautions(**{"derivatives.funding.rate_8h_equivalent": "0.000499"}) == []
+    assert cautions(**{"derivatives.long_short.to_long_share": "0.8"}) == ["long_short_crowded"]
+    assert cautions(**{"derivatives.long_short.to_long_share": "0.799"}) == []
+    assert cautions(**{"technical.primary.rsi_14.value": 70.0}) == ["rsi_overextended"]
+    assert cautions(**{"technical.primary.rsi_14.value": 69.9}) == []
+
+
+@pytest.mark.parametrize("rsi,expected", [(55.0, 0.0), (55.1, 1.0), (52.0, 0.0), (45.0, 0.0), (44.9, -1.0)])
+def test_rsi_momentum_boundaries(rsi, expected):
+    from app.signals.scoring import _momentum_part
+
+    value, _ = _momentum_part(tf_analysis(rsi=rsi, macd=0.0))
+    assert value == expected / 2  # the MACD histogram of 0 counts 0

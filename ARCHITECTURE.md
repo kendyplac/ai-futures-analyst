@@ -52,7 +52,7 @@ imported by everyone and import nothing from the app.
 | `news` | Collect news from approved official sources, dedupe, store revisions, rule-based analysis (Stage 8) | `core`, `config`, `database`, `market_data` (HTTP building blocks, OKX adapter) |
 | `macro` | Collect the official macro calendar, store revisions, rule-based taxonomy, event-risk windows and scores (Stage 9) | `core`, `config`, `database`, `news` (feed fetcher), `derivatives` (run limits, API helpers), `market_data` (HTTP building blocks, single-instance lock) |
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs, cost limits and no trading authority (Stage 10) | `core`, `config`, `database`, `news`, `macro`, `derivatives` (overview, API helpers), `market_data` (candle repository, single-instance lock) |
-| `signals` | Feature aggregation, scoring, decision | all analysis modules |
+| `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
 | `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
 | `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
 | `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
@@ -288,3 +288,18 @@ Stage 9 macro risk computed at one `as_of` (each isolated; old `as_of` refused b
 `views.py`, `api.py` (read-only `/ai/*`, never calls the model) and `__main__.py` (CLI; generation under a
 single-instance lock, `--dry-run` sends nothing) are the read side. The Stage 7.5 overview contract, news and macro
 are unchanged. Nothing is scheduled. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).
+
+## Signals & scoring (Stage 11)
+
+`app/signals/` turns the point-in-time results of every analysis stage into an explainable LONG / SHORT / NO TRADE;
+it has no trading capability and nothing executes its output. `inputs.py` builds one snapshot at a single `as_of`
+through each stage's own interface: Stage 5 `build_series` / `analyze_series` on candles closed by `as_of` (the
+Stage 5 engine has no `as_of`, so its building blocks are used and Stage 5 is unchanged), the Stage 7.5
+`overview_view`, the Stage 8 `items_view` with a first-seen coverage check, the Stage 9 `risk_view` and stored,
+validated Stage 10 outputs; each component is isolated. `scoring.py` is pure and versioned (`signal-rules-1`):
+directional components (technical, derivatives price/OI, news) normalised over the available ones, cautions and
+blocks, and the explanation; the AI is caution-only. `repository.py` stores signals append-only (migration 0009)
+with inputs, parameters, rules version and input hash, read point-in-time by creation time. `service.py` generates
+(a deliberate CLI operation; database reads only) and verifies (re-computation from the stored snapshot).
+`views.py`, `api.py` (read-only `/signals/*`) and `__main__.py` (CLI with identical JSON) are the read side. Stages
+5 - 10 and the Stage 7.5 overview contract are unchanged. Nothing is scheduled. Details: [docs/SIGNALS.md](docs/SIGNALS.md).

@@ -56,7 +56,12 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   (no trade instructions, predictions or probabilities), evidence checks, hard cost limits, off by default - see
   [docs/AI_ANALYST.md](docs/AI_ANALYST.md). No trading authority, not signals.
 
-No trading logic, signals or Telegram yet. The system never places orders.
+- **Stage 11 — Signals & scoring** (done): one explainable, versioned scoring engine reads the point-in-time
+  results of Stages 5, 7.5, 8, 9 and 10 at one `as_of` and outputs LONG / SHORT / NO TRADE with every factor, caution
+  and NO TRADE reason; each signal stores its inputs, parameters and rules version and can be re-computed and verified
+  - see [docs/SIGNALS.md](docs/SIGNALS.md). The score is not a probability; nothing is traded.
+
+No trade execution, risk management or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
 for the module design.
@@ -524,3 +529,25 @@ contain trade instructions, price predictions or probability claims, and checked
 is stored with its tokens and estimated cost and admitted only within per-run, size, daily-token and daily-cost
 limits. The API is read-only and never calls the model; outputs are visible from their creation time. No trading
 authority, not a signal. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).
+
+## Signals & scoring (Stage 11)
+
+```bash
+alembic upgrade head                                   # migration 0009: signals table
+python -m app.signals rules                            # weights, cautions, thresholds (rules signal-rules-1)
+python -m app.signals generate --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --timeframe 1H   # score the stored data now
+python -m app.signals latest                           # newest signal per instrument and timeframe
+python -m app.signals explain 1                        # factors, risks, NO TRADE reasons
+python -m app.signals verify 1                         # re-compute from the stored inputs
+curl 'http://127.0.0.1:8000/signals/latest?timeframe=1H'
+curl 'http://127.0.0.1:8000/signals/1/explanation'
+```
+
+Technical (Stage 5 on candles closed by `as_of`), derivatives (Stage 7.5 price vs open interest) and news (Stage 8
+rule directions) give a weighted directional score over the components that are available (missing ones are excluded
+and lower `coverage`, never counted as 0). Crowded funding or long/short, RSI extremes, high volatility, an elevated
+macro risk and high-importance AI news (AI is caution-only) reduce it. NO TRADE when a required component is missing
+or stale, coverage, agreement or quality is too low, a strong component opposes the direction, the score is below the
+threshold, or the macro event risk is high or unknown. Every signal stores its inputs, parameters and rules version;
+`verify` re-computes it. The API is read-only; generation is a CLI operation reading the database only. The score is
+not a probability or an expected return; nothing is traded. Details: [docs/SIGNALS.md](docs/SIGNALS.md).

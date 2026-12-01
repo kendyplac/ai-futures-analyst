@@ -129,6 +129,14 @@ def test_stale_and_missing_data_give_no_trade(client):
                                                                      "no_direction"}
     tech = late["result"]["components"]["technical"]
     assert tech["status"] == "stale" and "stale" in tech["reason"]
+    from tests.news_helpers import T0 as NEWS_SEEN
+
+    quiet = run(client, as_of=NEWS_SEEN + timedelta(hours=49), clock=Clock(NEWS_SEEN + timedelta(hours=50)),
+                dry_run=True)["signals"][0]  # no new news item for 49 h: collection is not evidently running
+    assert quiet["inputs"]["news"]["coverage_ok"] is False and quiet["result"]["components"]["news"]["status"] == "missing"
+    recent = run(client, as_of=NEWS_SEEN + timedelta(hours=47), clock=Clock(NEWS_SEEN + timedelta(hours=48)),
+                 dry_run=True)["signals"][0]
+    assert recent["inputs"]["news"]["coverage_ok"] is True
     empty = run(client, symbols=("SOL-USDT-SWAP",), dry_run=True)["signals"][0]
     assert empty["decision"] == "NO_TRADE" and "required_component_missing" in empty["no_trade_reasons"]
     assert empty["result"]["components"]["technical"]["reason"] == "primary timeframe: NO_DATA"
@@ -166,7 +174,7 @@ def test_ai_caution_is_point_in_time(client):
         item = session.scalars(select(NewsItem).order_by(NewsItem.id)).first()
         revision_id = session.scalar(select(NewsItemRevision.id).where(NewsItemRevision.item_id == item.id))
 
-    def classify_at(created, model):
+    def classify_at(created, model, market_wide=True, assets=()):
         AiRepository(client.engine).save(
             {"kind": "news_classification", "subject": f"news_revision:{revision_id}", "provider": "anthropic",
              "model_requested": model, "model_served": model, "prompt_version": "news-classify-1",
@@ -177,10 +185,13 @@ def test_ai_caution_is_point_in_time(client):
              "cost_basis": "test"},
             classification={"item_id": item.id, "revision_id": revision_id, "prompt_version": "news-classify-1",
                             "model": model, "created_at": created, "status": "valid",
-                            "category": "regulation_policy", "importance": "high", "market_wide": True,
-                            "confidence": "medium", "summary": "A policy decision.", "assets": [], "violations": []})
+                            "category": "regulation_policy", "importance": "high", "market_wide": market_wide,
+                            "confidence": "medium", "summary": "A policy decision.",
+                            "assets": [{"symbol": a, "evidence": a} for a in assets], "violations": []})
 
     classify_at(AS_OF + timedelta(minutes=1), "claude-opus-5-5")  # created after as_of: invisible
+    assert run(client, dry_run=True)["signals"][0]["result"]["cautions"] == []
+    classify_at(AS_OF - timedelta(hours=2), "claude-haiku-5-5", market_wide=False, assets=["ETH"])  # another coin
     assert run(client, dry_run=True)["signals"][0]["result"]["cautions"] == []
     classify_at(AS_OF - timedelta(hours=1), "claude-sonnet-5-5")
     s = run(client, dry_run=True)["signals"][0]
@@ -215,10 +226,11 @@ def test_verification_detects_tampering_and_unknown_rules(client):
     v = verify(client.repo.get(signal_id, as_of=LATER))
     assert (v["verified"], v["result_matches"], v["input_hash_matches"], v["differences"]) == (
         False, False, True, ["decision"])
-    with client.engine.begin() as conn:
+    with client.engine.begin() as conn:  # an input edit the scorer does not read: the result still matches
         conn.execute(update(Signal).where(Signal.id == signal_id).values(
-            result=stored.result, inputs={**stored.inputs, "news": None}))
-    assert verify(client.repo.get(signal_id, as_of=LATER))["input_hash_matches"] is False
+            result=stored.result, inputs={**stored.inputs, "instrument": {**stored.inputs["instrument"], "note": "x"}}))
+    edited = verify(client.repo.get(signal_id, as_of=LATER))
+    assert (edited["input_hash_matches"], edited["result_matches"], edited["verified"]) == (False, True, False)
     with client.engine.begin() as conn:
         conn.execute(update(Signal).where(Signal.id == signal_id).values(inputs=stored.inputs, rules_version="old-1"))
     old = verify(client.repo.get(signal_id, as_of=LATER))
