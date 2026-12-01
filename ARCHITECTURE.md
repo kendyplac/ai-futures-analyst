@@ -52,7 +52,7 @@ imported by everyone and import nothing from the app.
 | `news` | Collect news from approved official sources, dedupe, store revisions, rule-based analysis (Stage 8) | `core`, `config`, `database`, `market_data` (HTTP building blocks, OKX adapter) |
 | `macro` | Collect the official macro calendar, store revisions, rule-based taxonomy, event-risk windows and scores (Stage 9) | `core`, `config`, `database`, `news` (feed fetcher), `derivatives` (run limits, API helpers), `market_data` (HTTP building blocks, single-instance lock) |
 | `ai_analyst` | LLM news classification and market commentary, with schema-validated outputs, cost limits and no trading authority (Stage 10) | `core`, `config`, `database`, `news`, `macro`, `derivatives` (overview, API helpers), `market_data` (candle repository, single-instance lock) |
-| `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
+| `signals` | Feature aggregation, explainable scoring, LONG / SHORT / NO TRADE decision with stored inputs (Stage 11); experimental 5m / 15m rules with multi-timeframe context (Stage 12) | `core`, `config`, `database`, `technical_analysis`, `derivatives`, `news`, `macro`, `ai_analyst` (stored outputs), `market_data` (candle repository) |
 | `risk` | Risk rules, veto, stop/target/size proposals | `core`, `signals` types |
 | `backtesting` | Historical replay, metrics, honest reports | `signals`, `risk`, `database` |
 | `paper_trading` | Simulated positions and PnL (no real money) | `signals`, `risk`, `database` |
@@ -289,7 +289,7 @@ Stage 9 macro risk computed at one `as_of` (each isolated; old `as_of` refused b
 single-instance lock, `--dry-run` sends nothing) are the read side. The Stage 7.5 overview contract, news and macro
 are unchanged. Nothing is scheduled. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).
 
-## Signals & scoring (Stage 11)
+## Signals & scoring (Stages 11-12)
 
 `app/signals/` turns the point-in-time results of every analysis stage into an explainable LONG / SHORT / NO TRADE;
 it has no trading capability and nothing executes its output. `inputs.py` builds one snapshot at a single `as_of`
@@ -303,3 +303,16 @@ with inputs, parameters, rules version and input hash, read point-in-time by cre
 (a deliberate CLI operation; database reads only) and verifies (re-computation from the stored snapshot).
 `views.py`, `api.py` (read-only `/signals/*`) and `__main__.py` (CLI with identical JSON) are the read side. Stages
 5 - 10 and the Stage 7.5 overview contract are unchanged. Nothing is scheduled. Details: [docs/SIGNALS.md](docs/SIGNALS.md).
+
+Stage 12 adds the short timeframes 5m and 15m without touching the 1H / 4H path. `rules.py` is the rules registry: it
+maps a timeframe to its rules version (1H / 4H `signal-rules-1`, 5m / 15m `signal-rules-intraday-1`). It normalises
+timeframe names (`1h` -> `1H`; `1M` is OKX's month and is rejected) and re-computes a stored signal with exactly the
+version and parameter set it was made with. `inputs.technical_intraday` analyses the signal timeframe and its context
+timeframes (5m: 15m, 1h, 4h; 15m: 1h, 4h) with the same Stage 5 building blocks, each from candles closed by `as_of`.
+It also records data gaps, ATR %, volume state and volume-confirmed breakouts. The derivatives snapshot at 5m / 15m
+records the open-interest change at that resolution; the Stage 7.5 price vs OI pairing stays UNSUPPORTED there, so
+Stage 7.5 is unchanged. `scoring_intraday.py` is the pure short-timeframe scorer: technical, alignment and
+derivatives components; countertrend handling; noise, volume, breakout and crowding cautions; a cost floor on ATR
+against an assumed fee; and a `timeframe_alignment` report. It reuses the Stage 11 helpers without changing them.
+Short-timeframe signals are experimental until Stage 13 backtesting. No migration was needed: `signals.timeframe`
+already holds `15m`.

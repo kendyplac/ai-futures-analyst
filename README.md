@@ -61,6 +61,13 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   and NO TRADE reason; each signal stores its inputs, parameters and rules version and can be re-computed and verified
   - see [docs/SIGNALS.md](docs/SIGNALS.md). The score is not a probability; nothing is traded.
 
+- **Stage 12 — Short-timeframe signals (5m / 15m)** (done, **experimental**): separate, versioned rules
+  (`signal-rules-intraday-1`) with multi-timeframe context (5m entry timing, 15m confirmation, 1h / 4h trend),
+  countertrend cautions and blocks, noise / volume / false-breakout cautions and a cost floor on ATR against an
+  assumed fee. Spread and slippage are not measured; the signals are not validated against execution costs. The 1H / 4H
+  signals are unchanged - see [docs/SIGNALS.md](docs/SIGNALS.md#short-timeframes-5m--15m-stage-12-experimental).
+  Experimental until validated by Stage 13 backtesting.
+
 No trade execution, risk management or Telegram yet. The system never places orders.
 
 See [ROADMAP.md](ROADMAP.md) for all stages and [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -530,7 +537,7 @@ is stored with its tokens and estimated cost and admitted only within per-run, s
 limits. The API is read-only and never calls the model; outputs are visible from their creation time. No trading
 authority, not a signal. Details: [docs/AI_ANALYST.md](docs/AI_ANALYST.md).
 
-## Signals & scoring (Stage 11)
+## Signals & scoring (Stages 11-12)
 
 ```bash
 alembic upgrade head                                   # migration 0009: signals table
@@ -539,6 +546,8 @@ python -m app.signals generate --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --timeframe
 python -m app.signals latest                           # newest signal per instrument and timeframe
 python -m app.signals explain 1                        # factors, risks, NO TRADE reasons
 python -m app.signals verify 1                         # re-compute from the stored inputs
+python -m app.signals generate --symbols BTC-USDT-SWAP --timeframe 5m   # Stage 12 (also 15m): EXPERIMENTAL
+python -m app.signals rules --timeframe 15m            # the short-timeframe rules (signal-rules-intraday-1)
 curl 'http://127.0.0.1:8000/signals/latest?timeframe=1H'
 curl 'http://127.0.0.1:8000/signals/1/explanation'
 ```
@@ -551,3 +560,13 @@ or stale, coverage, agreement or quality is too low, a strong component opposes 
 threshold, or the macro event risk is high or unknown. Every signal stores its inputs, parameters and rules version;
 `verify` re-computes it. The API is read-only; generation is a CLI operation reading the database only. The score is
 not a probability or an expected return; nothing is traded. Details: [docs/SIGNALS.md](docs/SIGNALS.md).
+
+**Short timeframes (Stage 12, experimental until validated by Stage 13 backtesting).** `--timeframe 5m` / `15m` (API
+`timeframe=5m` / `15m`) use separate rules, `signal-rules-intraday-1`. The signal timeframe's trend and momentum count
+together with the trends of the context timeframes (5m: 15m / 1h / 4h; 15m: 1h / 4h), each from its own closed
+candles. One of 1h / 4h against the signal is a penalised `countertrend`; both against block it. High volatility, low
+volume, a breakout without volume, crowding and RSI extremes reduce the score. Elevated event risk, missing or stale
+data, and an ATR below 2 x the assumed round-trip fee (10 bp, configuration, not measured) give NO TRADE. Spread and
+slippage are not measured (no order-book data); every result says `validated_against_execution_costs: false`. Stage
+7.5 price vs open interest is not verified below 1H, so derivatives are unavailable at 5m / 15m (coverage 0.75), never
+replaced by hourly data. The 1H / 4H rules and results are unchanged.
