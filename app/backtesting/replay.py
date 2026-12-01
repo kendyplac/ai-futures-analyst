@@ -92,7 +92,11 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
         shadow = copy.deepcopy(risk_inputs)
         shadow["signal"]["decision"] = "LONG" if result["direction"] == "up" else "SHORT"
         levels = exact_json(assess(shadow, risk_params))
-    primary = (inputs.get("technical") or {}).get("primary") or {}
+    tech = inputs.get("technical") or {}
+    primary = tech.get("primary") or {}
+    higher = tech.get("higher") or (tech.get("context") or {}).get({"5m": "15m", "15m": "1h"}.get(timeframe, "")) or {}
+    market = risk_inputs.get("market") or {}
+    funding = risk_inputs.get("funding") or {}
     stop = (levels.get("stop") or {}).get("price")
     targets = [t["price"] for t in levels.get("take_profits") or []]
     valid_levels = bool(stop and targets and levels.get("direction") and all(t["valid"] for t in
@@ -105,7 +109,10 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
                    "reasons": [x["rule"] for x in result.get("no_trade_reasons") or []],
                    "cautions": [x["rule"] for x in result.get("cautions") or []], "input_hash": signal.input_hash,
                    "components": {k: v.get("status") for k, v in (result.get("components") or {}).items()},
-                   "regime": (primary.get("trend") or {}).get("classification")},
+                   "component_scores": {k: v.get("score") for k, v in (result.get("components") or {}).items()},
+                   "regime": (primary.get("trend") or {}).get("classification"),
+                   "higher_regime": (higher.get("trend") or {}).get("classification"),
+                   "countertrend": (result.get("timeframe_alignment") or {}).get("countertrend")},
         "risk": {"rules_version": assessment["rules_version"], "decision": assessment["decision"],
                  "block_reasons": assessment["block_reasons"],
                  "cautions": [c["code"] for c in assessment.get("cautions") or []],
@@ -113,9 +120,13 @@ def replay_decision(engine: Any, settings: Any, cfg: Any, *, symbol: str, timefr
                  "stop": (assessment.get("stop") or {}).get("price"),
                  "targets": [t["price"] for t in assessment.get("take_profits") or []],
                  "fee_per_unit": (assessment.get("execution_costs") or {}).get("fee_per_unit"),
+                 "volatility_state": market.get("volatility_state"), "atr_percent": market.get("atr_percent"),
+                 "atr_percentile": market.get("atr_percentile"),
+                 "funding_rate_8h": funding.get("rate_8h_equivalent") if funding.get("status") == "OK" else None,
                  "input_hash": input_hash(risk_inputs)},
         "levels": {"side": levels.get("direction"), "entry_reference": levels.get("entry_reference"), "stop": stop,
                    "targets": targets, "shadow": levels is not assessment,
+                   "best_reward_risk_after_fees": max(t["reward_risk_after_fees"] for t in levels["take_profits"]),
                    "block_reasons": levels["block_reasons"]} if valid_levels else None,
     }
 

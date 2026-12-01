@@ -17,7 +17,7 @@ from typing import Any
 
 from app.signals.rules import normalize_timeframe
 
-ENGINE_VERSION = "backtest-engine-1"
+ENGINE_VERSION = "backtest-engine-2"  # 2: richer decision records for research (Stage 13.5)
 TIMEFRAMES = ("5m", "15m", "1H", "4H")
 BAR_SECONDS = {"5m": 300, "15m": 900, "1H": 3600, "4H": 14400}
 DEFAULT_MAX_HOLDING_BARS = {"5m": 48, "15m": 32, "1H": 48, "4H": 30}  # 4 h, 8 h, 2 days, 5 days

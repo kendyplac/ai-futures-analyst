@@ -200,6 +200,8 @@ def shadow_outcome(d: dict[str, Any], market: Market, cfg: Any, scenarios: dict[
                              funding=market.funding.get(d["symbol"]), sub_bars=market.sub_bars(d["symbol"]))
         if sim["status"] != "filled":
             return {**out, "status": "skipped", "skip_reason": sim["skip_reason"]}
-        out.update({"status": "filled", "exit_reason": sim["exit_reason"], "r_gross": sim["r_gross"]})
+        out.update({"status": "filled", "exit_reason": sim["exit_reason"], "r_gross": sim["r_gross"],
+                    "entry_time": sim["entry_time"], "exit_time": sim["exit_time"],
+                    "holding_seconds": sim["holding_seconds"]})
         out["r_net"][name] = sim["r_net"]
     return out

@@ -196,7 +196,7 @@ def test_a_stored_run_and_its_verification(client):
     r = client.repo.get(report["id"])
     assert (r.status, r.decisions_count, r.run_hash) == ("completed", 10, report["run_hash"])
     assert r.rules_versions == {"signals": {"1H": "signal-rules-1"}, "risk": "risk-rules-1",
-                                "engine": "backtest-engine-1"}
+                                "engine": "backtest-engine-2"}
     assert set(r.result["scenarios"]) == {"optimistic", "base", "stress"}
     assert set(r.result["scenarios"]["base"]) == {"in_sample", "out_of_sample"} and r.result["walk_forward"]
     assert r.data_fingerprint["candles"][f"{SYM}/1h"]["rows"] > 0
