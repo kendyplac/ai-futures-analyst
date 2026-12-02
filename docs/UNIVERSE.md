@@ -97,6 +97,8 @@ Verdicts: `ADMISSIBLE`, `ADMISSIBLE_WITH_WARNINGS`, `NOT_ADMISSIBLE`.
 * **Backup.** `python -m app.paper_trading backup --to FILE` (SQLite online copy, verified, never overwrites;
   PostgreSQL: `pg_dump`).
 
+Scaling beyond 15 instruments (30 / 50 / 100) is planned, not implemented: [SCALING.md](SCALING.md).
+
 ## Limitations
 
 * Spread and depth are snapshots at the time of the check; liquidity changes during the day and in fast markets.
