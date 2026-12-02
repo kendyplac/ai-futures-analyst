@@ -105,6 +105,10 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   a SIMULATED portfolio (next-open entries, stop-first, partial take profits, fees, slippage, funding, MAE / MFE,
   equity); a locked, bounded tick with incremental collection; read-only `/paper/*` API and CLI; evaluation
   thresholds (INSUFFICIENT DATA below 100 trades / 30 days). See [docs/FORWARD_TESTING.md](docs/FORWARD_TESTING.md).
+- **Stage 14.1 — Forward-test operations and the 15-coin target universe** (in progress): fixed target universe of 15
+  OKX USDT perpetuals enabled in stages of 5 / 10 / 15; live public instrument checks (spread, depth, measured
+  cost vs assumptions); per-coin readiness under fixed rules and an admission gate; outage backfill, atomic tick
+  lock, macro / news refresh, live vs catch-up evaluation, verified backups. See [docs/UNIVERSE.md](docs/UNIVERSE.md).
 
 No real-money trading, no exchange order execution and no Telegram. The system never places orders; paper trading
 is SIMULATED.

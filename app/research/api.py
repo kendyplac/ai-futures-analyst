@@ -106,3 +106,34 @@ def research_factors(run_id: _ID, engine: Annotated[Engine | None, Depends(get_e
                      segment: Annotated[str | None, Query(max_length=16)] = None) -> Any:
     """Baseline research trades of a run grouped by factor (training segment by default; never out-of-sample)."""
     return _run(engine, lambda e: factors_view(e, run_id, segment=segment))
+
+
+def _universe(stage: int | None, symbols: str | None) -> list[str]:
+    from app.research.instruments import InstrumentError, symbols_for
+
+    try:
+        return symbols_for(stage, parse_symbols(symbols, get_settings()) if symbols else None)
+    except InstrumentError as exc:
+        raise ParamError("invalid_parameter", str(exc)) from None
+
+
+@router.get("/instruments")
+def research_instruments(engine: Annotated[Engine | None, Depends(get_engine)],
+                         stage: Annotated[int | None, Query(ge=5, le=15)] = None,
+                         symbols: Annotated[str | None, Query(max_length=400)] = None) -> Any:
+    """The latest STORED instrument check per symbol (Stage 14.1): contract specification, spread, measured cost of
+    market orders from order-book snapshots vs the cost assumptions. Never calls the exchange (checks are CLI-only)."""
+    from app.research.instruments import checks_view
+
+    return _run(engine, lambda e: checks_view(e, symbols=_universe(stage, symbols)))
+
+
+@router.get("/readiness")
+def research_readiness(engine: Annotated[Engine | None, Depends(get_engine)],
+                       stage: Annotated[int | None, Query(ge=5, le=15)] = None,
+                       symbols: Annotated[str | None, Query(max_length=400)] = None) -> Any:
+    """Per-coin admission for SIMULATED paper trading under rules fixed in advance (data and instrument quality only;
+    backtest and paper results are reported, never used to admit a coin)."""
+    from app.research.instruments import readiness_view
+
+    return _run(engine, lambda e: readiness_view(e, symbols=_universe(stage, symbols), now=datetime.now(UTC)))

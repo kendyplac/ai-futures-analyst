@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import pairwise
 from typing import Any
 
 import httpx
@@ -52,6 +53,7 @@ from app.market_data.models import (
     OpenInterestBucket,
     OpenInterestSnapshot,
     OpenInterestSnapshotBatch,
+    OrderBook,
     Ticker,
 )
 from app.market_data.rate_limit import WeightRateLimiter
@@ -254,6 +256,53 @@ class OkxSwapAdapter(HttpExchangeAdapter):
                 )
             )
         return contracts
+
+    # Contract fields position sizing and price rounding depend on (Stage 14.1), kept as the exchange's strings.
+    SPEC_FIELDS = ("instId", "instType", "state", "ruleType", "ctType", "settleCcy", "ctVal", "ctValCcy", "ctMult",
+                   "lotSz", "minSz", "tickSz", "lever", "listTime", "maxMktSz", "maxLmtSz")
+
+    def fetch_instrument_specs(self, symbols: list[str] | None = None) -> dict[str, dict[str, str | None]]:
+        """The published contract specification of each SWAP (all of them, or only ``symbols``): one public request.
+        Values are returned as published - never converted, rounded or defaulted (a missing field is None)."""
+        wanted = None if symbols is None else {s.strip().upper() for s in symbols}
+        out: dict[str, dict[str, str | None]] = {}
+        for raw in self._rows("/api/v5/public/instruments", {"instType": "SWAP"}):
+            if not isinstance(raw, dict) or not isinstance(raw.get("instId"), str):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "instrument entry invalid")
+            if wanted is None or raw["instId"] in wanted:
+                out[raw["instId"]] = {k: _opt_text(raw.get(k)) for k in self.SPEC_FIELDS}
+        return out
+
+    ORDER_BOOK_MAX_DEPTH = 400  # documented maximum levels per side of /api/v5/market/books
+
+    def fetch_order_book(self, symbol: str, depth: int = 400) -> OrderBook:
+        """A public order-book snapshot (``/api/v5/market/books``): up to ``depth`` levels per side, sizes in
+        contracts. Read-only market data for measuring spread and depth - this project never places orders."""
+        if not 1 <= depth <= self.ORDER_BOOK_MAX_DEPTH:
+            raise ValueError(f"depth must be 1..{self.ORDER_BOOK_MAX_DEPTH}")
+        row = self._first_row("/api/v5/market/books", {"instId": symbol, "sz": depth})
+
+        def side(name: str) -> tuple[tuple[Decimal, Decimal], ...]:
+            levels = row.get(name)
+            if not isinstance(levels, list):
+                raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"missing {name}")
+            out = []
+            for lvl in levels:
+                if not isinstance(lvl, list) or len(lvl) < 2:
+                    raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"invalid {name} level")
+                price, size = _dec(lvl[0], f"{name}.price"), _dec(lvl[1], f"{name}.size")
+                if price <= 0 or size < 0:
+                    raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, f"invalid {name} level values")
+                out.append((price, size))
+            return tuple(out)
+
+        bids, asks = side("bids"), side("asks")
+        if any(a[0] <= b[0] for a, b in pairwise(bids)) or any(b[0] <= a[0] for a, b in pairwise(asks)):
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "order book levels out of order")
+        if bids and asks and bids[0][0] >= asks[0][0]:
+            raise ExchangeError(FailureCategory.MALFORMED_RESPONSE, "crossed order book")
+        return OrderBook(exchange=self.name, symbol=symbol, bids=bids, asks=asks,
+                         ts=_ts(row.get("ts"), "ts"), source="okx_rest_books")
 
     # --------------------------------------------------------------- candles
 

@@ -124,6 +124,12 @@ def _stored(engine: Engine, item: Item, now: datetime, exchange: str) -> dict[st
             "estimated_requests": math.ceil(missing / PAGE_ROWS) if missing else 0}
 
 
+def stored_state(engine: Engine, item: Item, now: datetime, exchange: str = "okx") -> dict[str, Any]:
+    """What is stored of the item's series inside its window (``first`` / ``last`` time, counts; no network). Used by
+    the forward-test tick to reach back to the newest stored row after an outage (Stage 14.1)."""
+    return _stored(engine, item, now, exchange)
+
+
 def dry_run(engine: Engine, items: list[Item], limits: dict[str, int], *, now: datetime,
             exchange: str = "okx") -> dict[str, Any]:
     rows = [{**asdict(it), **_stored(engine, it, now, exchange)} for it in items]
@@ -134,8 +140,26 @@ def dry_run(engine: Engine, items: list[Item], limits: dict[str, int], *, now: d
                        "the exchange may serve less history than asked (that is reported, never filled).")]}
 
 
+class SharedContracts:
+    """An adapter whose ``list_contracts`` is fetched ONCE per collection run and shared by its derivative items
+    (Stage 14.1: with 15 instruments each tick would otherwise download the full OKX instrument list ~90 times).
+    Everything else is delegated unchanged; eligibility is still checked against the live list on every run."""
+
+    def __init__(self, adapter: Any, cache: dict[str, Any]) -> None:
+        self._adapter, self._cache = adapter, cache
+
+    def list_contracts(self) -> Any:
+        if "contracts" not in self._cache:
+            self._cache["contracts"] = self._adapter.list_contracts()
+        return self._cache["contracts"]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._adapter, name)
+
+
 def default_executors(engine: Engine, settings: Any) -> dict[str, Callable[[Item, datetime], dict[str, Any]]]:
-    """The existing collectors, one per dataset (each call is one item)."""
+    """The existing collectors, one per dataset (each call is one item). The live instrument list is fetched once per
+    set of executors (one collection run), not once per item."""
     from app.derivatives.funding import FundingCollector
     from app.derivatives.long_short import LongShortCollector
     from app.derivatives.open_interest import OpenInterestCollector
@@ -155,8 +179,10 @@ def default_executors(engine: Engine, settings: Any) -> dict[str, Callable[[Item
         finally:
             getattr(adapter, "close", lambda: None)()
 
+    shared: dict[str, Any] = {}
+
     def derivatives(item: Item, now: datetime) -> dict[str, Any]:
-        adapter = create_adapter(settings, settings.derivatives_exchange)
+        adapter = SharedContracts(create_adapter(settings, settings.derivatives_exchange), shared)
         repo = DerivativesRepository(engine)
         start, end = item.window(now)
         try:

@@ -44,6 +44,24 @@ TIMEFRAMES = ("5m", "15m", "1H", "4H")
 # lot size and minimum size in contracts, tick size in USDT
 INSTRUMENTS = {"BTC-USDT-SWAP": {"contract_value": "0.01", "lot_size": "0.01", "min_size": "0.01", "tick_size": "0.1"},
                "ETH-USDT-SWAP": {"contract_value": "0.1", "lot_size": "0.01", "min_size": "0.01", "tick_size": "0.01"}}
+# Stage 14.1 target universe: the published OKX specifications (public instruments API, read 2026-12-02). A version
+# stores the specifications of its own symbols only, so adding entries here never changes an existing version.
+INSTRUMENTS.update({
+    "SOL-USDT-SWAP": {"contract_value": "1", "lot_size": "0.01", "min_size": "0.01", "tick_size": "0.01"},
+    "XRP-USDT-SWAP": {"contract_value": "100", "lot_size": "0.01", "min_size": "0.01", "tick_size": "0.0001"},
+    "BNB-USDT-SWAP": {"contract_value": "0.01", "lot_size": "1", "min_size": "1", "tick_size": "0.01"},
+    "DOGE-USDT-SWAP": {"contract_value": "1000", "lot_size": "0.01", "min_size": "0.01", "tick_size": "0.00001"},
+    "ZEC-USDT-SWAP": {"contract_value": "0.01", "lot_size": "1", "min_size": "1", "tick_size": "0.01"},
+    "HYPE-USDT-SWAP": {"contract_value": "0.1", "lot_size": "1", "min_size": "1", "tick_size": "0.001"},
+    "NEAR-USDT-SWAP": {"contract_value": "10", "lot_size": "0.1", "min_size": "0.1", "tick_size": "0.001"},
+    "PEPE-USDT-SWAP": {"contract_value": "10000000", "lot_size": "0.1", "min_size": "0.1",
+                       "tick_size": "0.0000000001"},
+    "ADA-USDT-SWAP": {"contract_value": "100", "lot_size": "0.1", "min_size": "0.1", "tick_size": "0.0001"},
+    "LINK-USDT-SWAP": {"contract_value": "1", "lot_size": "0.1", "min_size": "0.1", "tick_size": "0.001"},
+    "LTC-USDT-SWAP": {"contract_value": "1", "lot_size": "0.1", "min_size": "0.1", "tick_size": "0.01"},
+    "AVAX-USDT-SWAP": {"contract_value": "1", "lot_size": "0.1", "min_size": "0.1", "tick_size": "0.001"},
+    "SUI-USDT-SWAP": {"contract_value": "1", "lot_size": "1", "min_size": "1", "tick_size": "0.0001"},
+})
 INVALIDATION = [
     "the stored configuration no longer matches its hash (tampering or corruption): the run is invalidated",
     "this build no longer has a signal / risk rules version the configuration names: the run is invalidated",
@@ -66,6 +84,8 @@ class Definition:
     symbols: tuple[str, ...] = SYMBOLS
     timeframes: tuple[str, ...] = TIMEFRAMES
     portfolio: dict[str, Any] = field(default_factory=dict)  # overrides of the default portfolio limits
+    # Stage 14.1: start only when every symbol passes app.research.instruments.readiness (not part of the config)
+    requires_admission: bool = False
 
 
 RESEARCH_SUMMARY = {
@@ -77,6 +97,25 @@ RESEARCH_SUMMARY = {
                    "none survived training under the protocol; nothing is statistically credible"),
     "conclusion": "the current strategy is frozen unchanged for forward OBSERVATION; it is not validated",
 }
+
+# Stage 14.1: the target universe in stages of 5 / 10 / 15 (the owner's order - never chosen by results). Same
+# rules and parameters as forward-candidate-1; only the instruments differ. Each stage is a separate version and run.
+_UNIVERSE = ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ZEC", "HYPE", "NEAR", "PEPE", "ADA", "LINK", "LTC", "AVAX",
+             "SUI")
+UNIVERSE_STAGES = {n: tuple(f"{c}-USDT-SWAP" for c in _UNIVERSE[:n]) for n in (5, 10, 15)}
+UNIVERSE_EVIDENCE = {**RESEARCH_SUMMARY,
+                     "universe": ("Stage 14.1 target universe: 15 OKX USDT perpetuals in the owner's order; a stage is "
+                                  "the first 5 / 10 / 15 of that list, never chosen by results"),
+                     "instrument_source": "OKX public instruments API, read 2026-12-02",
+                     "admission": "app.research.instruments.readiness (data and instrument quality only)"}
+
+
+def _universe_definition(n: int) -> Definition:
+    return Definition(f"forward-u{n}-1", "frozen_forward",
+                      f"The current strategy, unchanged (as forward-candidate-1), on the first {n} coins of the Stage "
+                      "14.1 target universe. UNVALIDATED — FORWARD OBSERVATION ONLY. Starts only when every coin is "
+                      "admissible.", evidence=UNIVERSE_EVIDENCE, symbols=UNIVERSE_STAGES[n], requires_admission=True)
+
 
 DEFINITIONS: dict[str, Definition] = {d.version: d for d in (
     Definition("production-baseline-1", "baseline",
@@ -90,6 +129,7 @@ DEFINITIONS: dict[str, Definition] = {d.version: d for d in (
                "Stage 13.6 direction on 5m (+0.16 R in training) but still negative under stress costs; NOT "
                "frozen, not forward-tested.", overlays={"stop_scale": 1.5},
                evidence={**RESEARCH_SUMMARY, "variant": "wider_stop_1_5x (research-candidates-2)"}),
+    *(_universe_definition(n) for n in (5, 10, 15)),
 )}
 
 
@@ -192,5 +232,6 @@ def verify_config(config: dict[str, Any], stored_hash: str) -> list[str]:
 
 def definitions_view() -> list[dict[str, Any]]:
     return [{"version": d.version, "status": d.status, "designation": DESIGNATIONS[d.status],
-             "description": d.description, "overlays": d.overlays, "startable": d.status in STARTABLE}
+             "description": d.description, "overlays": d.overlays, "startable": d.status in STARTABLE,
+             "symbols": list(d.symbols), "requires_admission": d.requires_admission}
             for d in DEFINITIONS.values()]

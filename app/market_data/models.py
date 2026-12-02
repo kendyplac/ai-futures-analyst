@@ -209,6 +209,19 @@ class MarkPrice:
 
 
 @dataclass(frozen=True, slots=True)
+class OrderBook:
+    """A public order-book snapshot (Stage 14.1): price levels best first, sizes in CONTRACTS as published.
+    Used only to MEASURE spread and depth for cost estimates; nothing is ever ordered."""
+
+    exchange: str
+    symbol: str
+    bids: tuple[tuple[Decimal, Decimal], ...]  # (price, contracts), highest price first
+    asks: tuple[tuple[Decimal, Decimal], ...]  # (price, contracts), lowest price first
+    ts: datetime
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class LiquidationEvent:
     """One liquidation as published by the exchange's public liquidation stream (Stage 7.4).
 

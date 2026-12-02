@@ -157,9 +157,18 @@ def positions_view(engine: Engine, run_id: int, *, status: str | None = None) ->
             "positions": [_position_dict(p, events[p.id]) for p in rows]}
 
 
-def _trade(p: Any) -> dict[str, Any]:
+def _decision_modes(engine: Engine, run_id: int) -> dict[int, str]:
+    """decision id -> ``live`` / ``catch_up`` (Stage 14.1: the two are evaluated separately)."""
+    from app.database.models import ForwardDecision
+
+    with Session(engine) as session:
+        return dict(session.execute(select(ForwardDecision.id, ForwardDecision.mode).where(
+            ForwardDecision.run_id == run_id)).all())
+
+
+def _trade(p: Any, mode: str | None = None) -> dict[str, Any]:
     s, plan = p.state, p.plan
-    return {"position_id": p.id, "symbol": p.symbol, "timeframe": p.timeframe, "side": p.side,
+    return {"position_id": p.id, "decision_mode": mode, "symbol": p.symbol, "timeframe": p.timeframe, "side": p.side,
             "decision_time": p.decision_time, "entry_time": s.get("entry_time"), "exit_time": s.get("exit_time"),
             "exit_reason": s.get("exit_reason"), "score": plan.get("score"), "regime": plan.get("regime"),
             "higher_regime": plan.get("higher_regime"), "volatility_state": plan.get("volatility_state"),
@@ -174,8 +183,9 @@ def _trade(p: Any) -> dict[str, Any]:
 
 def trades_view(engine: Engine, run_id: int) -> dict[str, Any]:
     _run_row(engine, run_id)
+    modes = _decision_modes(engine, run_id)
     return {"mode": SIMULATED, "run_id": run_id,
-            "trades": [_trade(p) for p in _positions(engine, run_id, ("closed",))]}
+            "trades": [_trade(p, modes.get(p.decision_id)) for p in _positions(engine, run_id, ("closed",))]}
 
 
 def decisions_view(engine: Engine, run_id: int, *, outcome: str | None = None, symbol: str | None = None,
@@ -301,6 +311,13 @@ def metrics_view(engine: Engine, run_id: int) -> dict[str, Any]:
     wins = [x for x in r_net if x > 0]
     losses = [x for x in r_net if x < 0]
     open_pos = _positions(engine, run_id, OPEN_STATUSES)
+    modes = _decision_modes(engine, run_id)
+    by_mode = {}
+    for m in ("live", "catch_up"):
+        sel = [t for t, p in zip(trades, closed, strict=True) if modes.get(p.decision_id) == m]
+        by_mode[m] = {"closed_trades": len(sel), "expectancy_r": _r_stats([float(_D(t["r_net"])) for t in sel]),
+                      "expectancy_r_stress": _r_stats([float(_D(t["stress"]["r_net"])) for t in sel
+                                                       if t.get("stress")])}
     for k in ("by_side", "by_timeframe", "by_symbol", "by_score", "by_regime", "by_risk_decision"):
         base.pop(k, None)
     return {"mode": SIMULATED, "run_id": run_id, "version": run.version, **base,
@@ -313,7 +330,11 @@ def metrics_view(engine: Engine, run_id: int) -> dict[str, Any]:
             "average_mfe_r": round(sum(float(_D(t["mfe_r"])) for t in trades) / len(trades), 6) if trades else None,
             "open_positions": len(open_pos),
             "unrealized_pnl": sum((_D(p.state.get("unrealized")) for p in open_pos), Decimal(0)),
-            "closed_trades": len(trades), "caveats": CAVEATS}
+            "closed_trades": len(trades), "by_decision_mode": by_mode,
+            "decision_mode_note": ("live = decided within one bar of its close; catch_up = decided later (e.g. after an "
+                                   "outage): point in time by availability but without live delays. The verdict uses "
+                                   "live trades only."),
+            "caveats": CAVEATS}
 
 
 def breakdown_view(engine: Engine, run_id: int) -> dict[str, Any]:
@@ -372,16 +393,20 @@ def evaluation_view(engine: Engine, run_id: int, *, now: datetime) -> dict[str, 
     m = metrics_view(engine, run_id)
     end = _utc(run.stopped_at) or now
     days = (end - _utc(run.started_at)).total_seconds() / 86400
-    n = m["closed_trades"]
+    live = m["by_decision_mode"]["live"]
+    n = live["closed_trades"]  # Stage 14.1: the verdict reads LIVE decisions only (catch-up is reported apart)
     p = THRESHOLDS["preliminary"]
-    boot = m.get("expectancy_r_bootstrap") or {}
+    boot = live["expectancy_r"].get("bootstrap") or {}
     ci = boot.get("ci95") if isinstance(boot, dict) else None
-    stress_mean = (m["expectancy_r_stress"] or {}).get("mean_r")
+    stress_mean = live["expectancy_r_stress"].get("mean_r")
     verdict, level = verdict_for(n, days, ci, stress_mean)
     return {"mode": SIMULATED, "run_id": run_id, "version": run.version, "designation": sv.designation,
             "verdict": verdict, "level": level, "promotion": "never automatic",
-            "observed": {"closed_trades": n, "days": round(days, 2), "expectancy_r": m["expectancy_r"],
+            "verdict_basis": "live decisions only; catch-up decisions are reported in all_trades / by_decision_mode",
+            "observed": {"closed_trades": n, "days": round(days, 2), "expectancy_r": live["expectancy_r"]["mean_r"],
                          "expectancy_r_ci95": ci, "expectancy_r_stress": stress_mean,
+                         "all_trades": {"closed_trades": m["closed_trades"], "expectancy_r": m["expectancy_r"]},
+                         "by_decision_mode": m["by_decision_mode"],
                          "net_profit": m["net_profit"], "pnl_before_costs": m["pnl_before_costs"],
                          "max_drawdown_percent": m["max_drawdown_percent"], "profit_factor": m["profit_factor"],
                          "win_rate": m["win_rate"], "win_rate_ci95": m["win_rate_ci95"],
@@ -421,7 +446,7 @@ def health_view(engine: Engine, *, now: datetime) -> dict[str, Any]:
         coll = session.get(CollectionRun, last_tick.collection_run_id) if last_tick and \
             last_tick.collection_run_id else None
         series = []
-        for symbol in ("BTC-USDT-SWAP", "ETH-USDT-SWAP"):
+        for symbol in _observed_symbols(session):
             for tf, sec in (("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400)):
                 last = session.scalar(select(func.max(MarketCandle.open_time)).where(
                     MarketCandle.exchange == "okx", MarketCandle.symbol == symbol, MarketCandle.timeframe == tf,
@@ -462,6 +487,8 @@ def health_view(engine: Engine, *, now: datetime) -> dict[str, Any]:
     if liq_last is None or now - _utc(liq_last) > timedelta(hours=1):
         warnings.append("no liquidation events in the last hour: the liquidation stream is not running (it is a "
                         "separate WebSocket process; OKX offers no liquidation history)")
+    context = _context_health(engine, now)
+    warnings += context.pop("warnings")
     return {"mode": SIMULATED, "now": now, "active_runs": active,
             "last_tick": None if last_tick is None else {
                 "id": last_tick.id, "status": last_tick.status, "started_at": last_tick.started_at,
@@ -473,7 +500,46 @@ def health_view(engine: Engine, *, now: datetime) -> dict[str, Any]:
                 "failed_items": [{**pl, **pr} for pl, pr in zip(coll.plan, coll.progress, strict=True)
                                  if pr.get("status") == "failed"]},
             "series": series, "liquidations": {"last_event": liq_last, "events_24h": liq_24h},
-            "healthy": not warnings, "warnings": warnings}
+            "context": context, "healthy": not warnings, "warnings": warnings}
+
+
+def _observed_symbols(session: Session) -> list[str]:
+    """The symbols of the active forward runs (Stage 14.1: any universe size); BTC / ETH when none is active."""
+    from app.database.models import ForwardRun, StrategyVersion
+
+    rows = session.scalars(select(StrategyVersion.config).join(ForwardRun, ForwardRun.strategy_version_id ==
+                                                               StrategyVersion.id).where(ForwardRun.status == "active"))
+    symbols = sorted({sym for cfg in rows for sym in cfg["symbols"]})
+    return symbols or ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
+
+
+def _context_health(engine: Engine, now: datetime) -> dict[str, Any]:
+    """Macro calendar coverage and news freshness at ``now`` (Stage 14.1): without them the event-risk blocks and the
+    news component silently stop applying, so a lapse is a health warning."""
+    from app.config import get_settings
+    from app.database.models import NewsItem
+    from app.macro.repository import MacroRepository
+    from app.macro.views import risk_view
+
+    settings = get_settings()
+    warnings = []
+    try:
+        cov = risk_view(MacroRepository(engine), settings, as_of=now)["coverage"]
+        macro = {"status": cov["status"], "horizon_end": cov.get("horizon_end")}
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal for health
+        macro = {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:200]}
+    if macro["status"] != "OK":
+        warnings.append(f"macro calendar coverage {macro['status']}: event-risk blocks do not apply (refresh the "
+                        "calendar: AFA_MACRO_ENABLED=true lets the tick do it)")
+    with Session(engine) as session:
+        newest = session.scalar(select(func.max(NewsItem.first_seen_at)).where(NewsItem.first_seen_at <= now))
+    hours = settings.signal_news_coverage_hours
+    news_ok = newest is not None and now - _utc(newest) <= timedelta(hours=hours)
+    if not news_ok:
+        warnings.append(f"no news item first seen in the last {hours} h: the news component is missing from signals "
+                        "(AFA_NEWS_ENABLED=true lets the tick collect news)")
+    return {"macro": macro, "news": {"newest_first_seen_at": newest, "status": "ok" if news_ok else "stale"},
+            "warnings": warnings}
 
 
 def _fresh(dataset: str, symbol: str, series: str, last_end: datetime | None, step: int,

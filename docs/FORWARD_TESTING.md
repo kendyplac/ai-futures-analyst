@@ -49,8 +49,15 @@ python -m app.paper_trading stop 1 --reason "..."
 
 * Example crontab:
   `*/5 * * * * cd /srv/afa && AFA_DERIVATIVES_ENABLED=true python -m app.paper_trading tick >> tick.log 2>&1`
-* A tick is safe to repeat and never runs twice at once (see "Operations").
-* A missed tick only delays the next one; nothing is lost. Decisions are then labelled `catch_up` (see below).
+* A tick is safe to repeat and never runs twice at once (see "Operations"; since Stage 14.1 the start is atomic on
+  SQLite and PostgreSQL).
+* A missed tick delays the next one. Since Stage 14.1 the next tick reaches back to the newest stored row of every
+  series (+1 day), **up to 7 days**. After a longer outage run `python -m app.research collect` for the gap BEFORE the
+  next tick; otherwise the decisions whose candle is still missing after the 10-minute wait are recorded as NO TRADE
+  `decision_candle_missing` (never filled). Late decisions are labelled `catch_up` and are kept out of the verdict
+  (see "Metrics and evaluation").
+* Backup (SQLite): `python -m app.paper_trading backup --to /backups/afa-YYYYMMDD.db` (online copy, verified; never
+  overwrites). PostgreSQL: `pg_dump --format=custom`.
 
 ## Architecture
 

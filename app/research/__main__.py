@@ -13,12 +13,15 @@
     python -m app.research candidates RUN_ID           # the Stage 13.6 candidate variants (research-candidates-2)
     python -m app.research list [--run-id N] | experiment ID
     python -m app.research oos EXPERIMENT_ID NEW_RUN_ID  # forward out-of-sample of a frozen candidate
+    python -m app.research instruments [--stage 5|10|15 | --symbols A,B] [--check [--samples 3] [--interval 10]]
+    python -m app.research readiness [--stage 5|10|15 | --symbols A,B]   # Stage 14.1 per-coin admission
 
 ``collect`` fetches only what is missing (existing collectors: pagination, rate limits, retries, idempotent saves),
 within hard per-item caps; ``--dry-run`` estimates the work from what is stored and fetches nothing; progress is stored
 after every item, Ctrl+C leaves the run resumable (``--resume``). Read commands print exactly the JSON of the matching
-``GET /research/...`` route. Exit codes: 0 ok; 2 invalid arguments, unknown id or no database; 3 collection disabled;
-130 interrupted.
+``GET /research/...`` route. ``instruments --check`` is the only live command besides ``collect``: public contract
+specifications and order books, stored in ``instrument_checks``. Exit codes: 0 ok; 1 exchange error; 2 invalid
+arguments, unknown id or no database; 3 collection disabled; 130 interrupted.
 """
 
 import argparse
@@ -31,6 +34,7 @@ from typing import Any
 from app.config import get_settings
 from app.core.logging import configure_logging
 from app.derivatives.api import exact_json
+from app.market_data.errors import ExchangeError
 from app.research.views import (
     ParamError,
     collection_view,
@@ -95,6 +99,16 @@ def _parser() -> argparse.ArgumentParser:
     oo = sub.add_parser("oos")
     oo.add_argument("experiment_id", type=int)
     oo.add_argument("new_run_id", type=int)
+    ins = sub.add_parser("instruments", help="stored instrument checks; --check runs a LIVE public check and stores "
+                                             "it (as GET /research/instruments)")
+    ins.add_argument("--symbols")
+    ins.add_argument("--stage", type=int, choices=[5, 10, 15])
+    ins.add_argument("--check", action="store_true", help="fetch specifications and order books now (public data)")
+    ins.add_argument("--samples", type=int, default=3)
+    ins.add_argument("--interval", type=float, default=10.0, help="seconds between book snapshots")
+    rd = sub.add_parser("readiness", help="per-coin admission for paper trading (as GET /research/readiness)")
+    rd.add_argument("--symbols")
+    rd.add_argument("--stage", type=int, choices=[5, 10, 15])
     return ap
 
 
@@ -155,8 +169,37 @@ def _collect(args: argparse.Namespace, engine: Any, settings: Any, clock: Callab
         return 2
 
 
+def _instruments(args: argparse.Namespace, engine: Any, settings: Any, clock: Callable[[], datetime],
+                 sleep: Callable[[float], None], adapter: Any = None) -> int:
+    from app.research import instruments as ins
+
+    symbols = ins.symbols_for(args.stage, parse_symbols(args.symbols, settings) if args.symbols else None)
+    if args.cmd == "readiness":
+        print(_dump(ins.readiness_view(engine, symbols=symbols, now=clock())))
+        return 0
+    if args.check:
+        if not settings.derivatives_enabled:
+            print("live checks call OKX: set AFA_DERIVATIVES_ENABLED=true (public market data only, no keys)",
+                  file=sys.stderr)
+            return 3
+        from app.market_data.exchange import create_adapter
+
+        adapter = adapter or create_adapter(settings, "okx")
+        try:
+            rows = ins.run_check(adapter, symbols, samples=args.samples, interval_seconds=args.interval,
+                                 sleep=sleep, clock=clock)
+        finally:
+            getattr(adapter, "close", lambda: None)()
+        ins.store_checks(engine, rows)
+    print(_dump(ins.checks_view(engine, symbols=symbols)))
+    return 0
+
+
 def main(argv: list[str] | None = None, *, engine: Any = None, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-         executors: dict[str, Any] | None = None) -> int:
+         executors: dict[str, Any] | None = None, sleep: Callable[[float], None] | None = None) -> int:
+    import time
+
+    sleep = sleep or time.sleep
     args = _parser().parse_args(argv)
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -208,6 +251,8 @@ def main(argv: list[str] | None = None, *, engine: Any = None, clock: Callable[[
 
             print(_dump(forward_oos(engine, args.experiment_id, args.new_run_id)))
             return 0
+        if args.cmd in ("instruments", "readiness"):
+            return _instruments(args, engine, settings, clock, sleep)
         view = {"collection": lambda: collection_view(engine, args.run_id),
                 "experiment": lambda: experiment_view(engine, args.experiment_id),
                 "factors": lambda: factors_view(engine, args.run_id, segment=args.segment)}[args.cmd]()
@@ -219,6 +264,9 @@ def main(argv: list[str] | None = None, *, engine: Any = None, clock: Callable[[
     except (ParamError, InvalidRequest, ValueError) as exc:
         print(f"invalid request: {exc}", file=sys.stderr)
         return 2
+    except ExchangeError as exc:  # e.g. the exchange is unreachable during a live check: say so, exit 1
+        print(f"exchange error: {exc.category.value}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

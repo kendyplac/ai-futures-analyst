@@ -38,7 +38,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import Any
 
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.paper_trading.strategies import (
@@ -139,6 +139,10 @@ def freeze(engine: Engine, settings: Any, version: str, *, now: datetime) -> dic
 def start_run(engine: Engine, version: str, *, now: datetime) -> dict[str, Any]:
     from app.database.models import ForwardRun, StrategyVersion
 
+    with Session(engine) as session:  # the admission gate reads stored data outside the write transaction
+        stored = session.scalar(select(StrategyVersion).where(StrategyVersion.version == version))
+        symbols = list(stored.config["symbols"]) if stored is not None else []
+    admission = _admission(engine, version, symbols, now) if stored is not None else None
     with Session(engine) as session, session.begin():
         sv = session.scalar(select(StrategyVersion).where(StrategyVersion.version == version))
         if sv is None:
@@ -155,7 +159,23 @@ def start_run(engine: Engine, version: str, *, now: datetime) -> dict[str, Any]:
                          created_at=now, started_at=now)
         session.add(run)
         session.flush()
-        return {"run_id": run.id, "version": version, "started_at": now, "config_hash": sv.config_hash}
+        return {"run_id": run.id, "version": version, "started_at": now, "config_hash": sv.config_hash,
+                "admission": admission}
+
+
+def _admission(engine: Engine, version: str, symbols: list[str], now: datetime) -> dict[str, str] | None:
+    """Stage 14.1 gate: a version that requires admission starts only when no symbol is NOT_ADMISSIBLE."""
+    definition = DEFINITIONS.get(version)
+    if definition is None or not definition.requires_admission:
+        return None
+    from app.research.instruments import readiness
+
+    coins = readiness(engine, symbols, now=now)
+    bad = [c for c in coins if c["status"] == "NOT_ADMISSIBLE"]
+    if bad:
+        raise StrategyError(f"{version} cannot start: not admissible: " + "; ".join(
+            f"{c['symbol']}: {c['failures'][0]}" for c in bad) + " (see `python -m app.research readiness`)")
+    return {c["symbol"]: c["status"] for c in coins}
 
 
 # ------------------------------------------------------------------ market data access
@@ -779,12 +799,47 @@ def stop_run(engine: Engine, run_id: int, *, now: datetime, reason: str) -> dict
 TICK_COLLECTION = {"candles": {"5m": 1, "15m": 2, "1h": 3, "4h": 5, "1d": 10},
                    "open_interest": {"5m": 1, "15m": 1, "1H": 2, "4H": 3},
                    "funding_days": 3, "long_short": {"5m": 1, "1H": 2}}
+# Stage 14.1: after an outage the tick reaches back to the newest STORED row of each series (+1 day), up to this many
+# days per item; a longer outage needs `python -m app.research collect` before the next tick (its missing decisions
+# would otherwise be recorded as decision_candle_missing - never filled).
+TICK_MAX_BACKFILL_DAYS = 7
+TICK_LIMITS = {"max_items": 400, "max_estimated_requests": 6000}
+TICK_LOCK_KEY = 0x7A5E_0014  # PostgreSQL advisory transaction lock that serializes tick starts
+CONTEXT_REFRESH = {"macro": timedelta(hours=12), "news": timedelta(hours=1)}
+
+
+def tick_plan(engine: Engine, symbols: list[str], now: datetime) -> tuple[list[Any], dict[str, int]]:
+    """The tick's collection plan: the fixed recent window of every series, widened after an outage to the newest
+    stored row (+1 day), capped at ``TICK_MAX_BACKFILL_DAYS`` per item. Scales with the number of symbols."""
+    from app.research import collect as col
+
+    items, _ = col.build_plan(symbols=symbols, candles=TICK_COLLECTION["candles"],
+                              open_interest=TICK_COLLECTION["open_interest"],
+                              funding_days=TICK_COLLECTION["funding_days"],
+                              long_short=TICK_COLLECTION["long_short"], limits=TICK_LIMITS)
+    widened = []
+    for it in items:
+        probe = col.Item(it.dataset, it.symbol, it.series, TICK_MAX_BACKFILL_DAYS)
+        last = col.stored_state(engine, probe, now)["last"]
+        if last is None:
+            days = TICK_MAX_BACKFILL_DAYS
+        else:
+            gap_days = (now - _utc(last)).total_seconds() / 86400
+            days = min(TICK_MAX_BACKFILL_DAYS, max(it.days, int(gap_days) + 1))
+        widened.append(col.Item(it.dataset, it.symbol, it.series, days))
+    return widened, {**col.DEFAULT_LIMITS, **TICK_LIMITS}
 
 
 def _acquire(engine: Engine, now: datetime) -> int:
     from app.database.models import PaperTick
 
     with Session(engine) as session, session.begin():
+        # check-then-insert must be atomic across processes: PostgreSQL - an advisory transaction lock; SQLite - take
+        # the database write lock first (a no-op UPDATE), so a concurrent tick waits instead of reading "no tick"
+        if engine.dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": TICK_LOCK_KEY})
+        else:
+            session.execute(update(PaperTick).where(PaperTick.id == -1).values(status="running"))
         running = list(session.scalars(select(PaperTick).where(PaperTick.status == "running")))
         for t in running:
             if now - _utc(t.heartbeat_at) > LOCK_STALE_AFTER:
@@ -839,10 +894,7 @@ def tick(engine: Engine, settings: Any, *, clock: Callable[[], datetime] = lambd
                 summary["collection"] = {"status": "skipped", "reason": "AFA_DERIVATIVES_ENABLED is false"}
                 status = "partial"
             else:
-                items, limits = col.build_plan(symbols=symbols, candles=TICK_COLLECTION["candles"],
-                                               open_interest=TICK_COLLECTION["open_interest"],
-                                               funding_days=TICK_COLLECTION["funding_days"],
-                                               long_short=TICK_COLLECTION["long_short"])
+                items, limits = tick_plan(engine, symbols, now)
                 collection_run_id = col.CollectionRepository(engine).create(
                     now=now, exchange="okx", items=items, limits=limits,
                     source={"purpose": "forward test tick", "tick_id": tick_id})
@@ -856,6 +908,9 @@ def tick(engine: Engine, settings: Any, *, clock: Callable[[], datetime] = lambd
                 if result["status"] != "completed":
                     status = "partial"
         _heartbeat(engine, tick_id, clock())
+        if collect and runs:
+            summary["context"] = refresh_context(engine, settings, now=clock())
+            _heartbeat(engine, tick_id, clock())
         for r in runs:
             _heartbeat(engine, tick_id, clock())
             try:
@@ -880,5 +935,79 @@ def tick(engine: Engine, settings: Any, *, clock: Callable[[], datetime] = lambd
     return {"tick_id": tick_id, "status": status, **summary}
 
 
+def _context_due(engine: Engine, model: Any, every: timedelta, now: datetime) -> tuple[bool, datetime | None]:
+    with Session(engine) as session:
+        last = session.scalar(select(func.max(model.last_attempt_at)))
+    return (last is None or now - _utc(last) >= every), last
+
+
+def refresh_context(engine: Engine, settings: Any, *, now: datetime,
+                    collectors: dict[str, Callable[[], dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """Keep the macro calendar (every 12 h) and the news (every hour) current, with the EXISTING collectors (their
+    own sources, limits, retries and single-instance locks). Each is optional (AFA_MACRO_ENABLED / AFA_NEWS_ENABLED)
+    and isolated: a failure is reported here and in ``health`` and never stops the tick or a run."""
+    from app.database.models import MacroSourceState, NewsSourceState
+
+    collectors = collectors or _context_collectors(engine, settings)
+    out: dict[str, Any] = {}
+    for name, enabled, model in (("macro", settings.macro_enabled, MacroSourceState),
+                                 ("news", settings.news_enabled, NewsSourceState)):
+        if not enabled:
+            out[name] = {"status": "disabled", "reason": f"AFA_{name.upper()}_ENABLED is false"}
+            continue
+        due, last = _context_due(engine, model, CONTEXT_REFRESH[name], now)
+        if not due:
+            out[name] = {"status": "not_due", "last_attempt_at": last}
+            continue
+        try:
+            report = collectors[name]()
+            failed = [r.get("source") or r.get("id") for r in report.get("sources", []) if r.get("status") == "failed"]
+            out[name] = {"status": "partial" if failed else "completed", "failed_sources": failed}
+        except Exception as exc:  # noqa: BLE001 - isolated: reported, the tick continues
+            log.warning("%s refresh failed: %s", name, exc)
+            out[name] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:300]}
+    return out
+
+
+def _context_collectors(engine: Engine, settings: Any) -> dict[str, Callable[[], dict[str, Any]]]:
+    def macro() -> dict[str, Any]:
+        from app.macro.__main__ import LOCK_NAME
+        from app.macro.collector import MacroCollector, build_fetcher
+        from app.macro.repository import MacroRepository
+        from app.market_data.stream.lock import SingleInstanceLock
+
+        lock = SingleInstanceLock(engine, LOCK_NAME)
+        if not lock.try_acquire():
+            return {"sources": [], "skipped": "another macro collector is running"}
+        try:
+            return MacroCollector(settings, MacroRepository(engine), fetcher=build_fetcher(settings)).collect()
+        finally:
+            lock.release()
+
+    def news() -> dict[str, Any]:
+        from app.market_data.exchange import create_adapter
+        from app.market_data.stream.lock import SingleInstanceLock
+        from app.news.__main__ import LOCK_NAME
+        from app.news.collector import NewsCollector
+        from app.news.fetch import FeedFetcher
+        from app.news.repository import NewsRepository
+
+        lock = SingleInstanceLock(engine, LOCK_NAME)
+        if not lock.try_acquire():
+            return {"sources": [], "skipped": "another news collector is running"}
+        okx = create_adapter(settings, "okx")
+        try:
+            fetcher = FeedFetcher(user_agent=settings.news_user_agent, timeout_seconds=settings.news_request_timeout_seconds,
+                                  max_bytes=settings.news_max_response_bytes,
+                                  requests_per_minute_per_host=settings.news_requests_per_minute_per_host,
+                                  max_retries=settings.news_max_retries)
+            return NewsCollector(settings, NewsRepository(engine), fetcher=fetcher, okx=okx).collect()
+        finally:
+            okx.close()
+            lock.release()
+
+    return {"macro": macro, "news": news}
+
+
 __all__ = ["PaperError", "advance_run", "bar_closes", "category", "freeze", "frontier", "position_as_of",
-           "start_run", "stop_run", "tick"]
+           "refresh_context", "start_run", "stop_run", "tick", "tick_plan"]

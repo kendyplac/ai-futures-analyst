@@ -983,3 +983,23 @@ class PaperTick(Base):
     collection_run_id: Mapped[int | None] = mapped_column(_ID, ForeignKey("collection_runs.id"), nullable=True)
     summary: Mapped[dict] = mapped_column(JSON, nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class InstrumentCheck(Base):
+    """One live readiness check of a USDT perpetual (Stage 14.1): the published contract specification, spread and
+    order-book depth snapshots, and the measured cost estimates against the configured cost assumptions. Public market
+    data only; append-only (a later check never changes an earlier one)."""
+
+    __tablename__ = "instrument_checks"
+    __table_args__ = (
+        Index("ix_instrument_checks_symbol", "exchange", "symbol", "checked_at"),
+        CheckConstraint("status IN ('ok', 'warning', 'failed', 'not_listed')", name="status_valid"),
+    )
+
+    id: Mapped[int] = mapped_column(_ID, primary_key=True)
+    checked_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(40), nullable=False)
+    check_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    result: Mapped[dict] = mapped_column(JSON, nullable=False)

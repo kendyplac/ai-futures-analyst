@@ -213,7 +213,8 @@ def test_api_and_cli_parity(client, capsys):
 def test_the_research_api_is_read_only():
     paths = app.openapi()["paths"]
     research = {p: set(ops) for p, ops in paths.items() if p.startswith("/research")}
-    assert len(research) == 8 and all(ops == {"get"} for ops in research.values())
+    # 8 Stage 13.5 routes + /research/instruments and /research/readiness (Stage 14.1), all GET
+    assert len(research) == 10 and all(ops == {"get"} for ops in research.values())
 
 
 def test_cli_coverage_and_oi_check(client, capsys):

@@ -7,6 +7,7 @@ Write commands (CLI only):
     python -m app.paper_trading tick [--no-collect]            # one bounded cycle: collect, decide, simulate
     python -m app.paper_trading loop --interval 300 --max-ticks 288 [--max-failures 3] [--no-collect]
     python -m app.paper_trading stop RUN_ID --reason "..."     # end the evaluation period (final)
+    python -m app.paper_trading backup --to FILE               # SQLite online copy, verified (PostgreSQL: pg_dump)
 
 Read commands (identical JSON to ``GET /paper/...``; ``positions`` is ``GET /paper/runs/{id}/book``):
 
@@ -57,6 +58,7 @@ def _parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stop")
     st.add_argument("run_id", type=int)
     st.add_argument("--reason", required=True)
+    sub.add_parser("backup").add_argument("--to", required=True, dest="target")
     for name in ("status", "health", "strategies", "runs"):
         sub.add_parser(name)
     sub.add_parser("ticks").add_argument("--limit", type=int, default=50)
@@ -146,6 +148,16 @@ def main(argv: list[str] | None = None, *, engine: Any = None, clock: Callable[[
             return 0 if out["status"] == "completed" else 4
         if args.cmd == "loop":
             return _loop(args, engine, settings, clock, executors, evaluator, sleep)
+        if args.cmd == "backup":
+            from app.paper_trading.backup import BackupError, backup
+
+            try:
+                out = backup(engine, args.target, now=clock())
+            except BackupError as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 3
+            print(_dump(out))
+            return 0 if out["status"] == "verified" else 4
         print(_dump(_read(args, engine, clock())))
         return 0
     except (v.ParamError, ValueError) as exc:

@@ -413,3 +413,17 @@ re-simulated on a stored run's bars with the Stage 13 simulator.
   JSON.
 
 Migration 0013 adds the seven tables. Details: [docs/FORWARD_TESTING.md](docs/FORWARD_TESTING.md).
+
+### Stage 14.1 additions
+
+* **`app/research/instruments.py`.** The fixed 15-coin target universe and its stages (5 / 10 / 15); a live,
+  public-data instrument check (specifications and order-book snapshots through two new read-only OKX adapter
+  methods, `fetch_instrument_specs` and `fetch_order_book`), stored append-only in `instrument_checks` (migration
+  0014); and `readiness`, a read-only per-coin admission under rules fixed in advance. Read side: `GET
+  /research/instruments`, `GET /research/readiness` and the matching CLI commands.
+* **`app/paper_trading`.** Staged versions `forward-u5-1` / `-u10-1` / `-u15-1` (same rules, admission gate at
+  `start`); `tick_plan` (outage backfill up to 7 days, any number of symbols); an atomic tick start; optional macro /
+  news refresh with the existing collectors; live vs catch-up evaluation; health per active-run symbol with macro /
+  news context; `backup.py` (verified SQLite online copy).
+
+Details: [docs/UNIVERSE.md](docs/UNIVERSE.md).
