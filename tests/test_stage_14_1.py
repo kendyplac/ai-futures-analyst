@@ -252,7 +252,7 @@ def test_backtest_results_are_reported_but_never_admit_a_coin(engine):
                           summary={}, result=great, run_hash="h"))
     view = ins.readiness_view(engine, symbols=["SOL-USDT-SWAP"], now=NOW)
     coin = view["coins"][0]
-    assert coin["status"] == "NOT_ADMISSIBLE" and coin["backtests"][0]["segments"]["in_sample"]["base"]["trades"] == 500
+    assert coin["status"] == "NOT_ADMISSIBLE" and coin["backtests"][0]["segments"]["training"]["base"]["trades"] == 500
     assert "NEVER used for admission" in view["rules"][-1]
 
 
@@ -377,8 +377,35 @@ def test_catch_up_trades_are_reported_apart_and_not_in_the_verdict(engine, versi
     assert m["closed_trades"] == 1 and m["by_decision_mode"]["catch_up"]["closed_trades"] == 1
     assert m["by_decision_mode"]["live"]["closed_trades"] == 0
     e = evaluation_view(engine, run, now=T0 + 6 * H)
-    assert e["observed"]["closed_trades"] == 0 and e["observed"]["all_trades"]["closed_trades"] == 1
-    assert e["verdict"].startswith("INSUFFICIENT DATA") and "live decisions only" in e["verdict_basis"]
+    assert e["observed"]["live"]["closed_trades"] == 0 and e["observed"]["all_trades"]["closed_trades"] == 1
+    assert e["verdict"].startswith("INSUFFICIENT DATA") and "LIVE trades only" in e["verdict_basis"]
+
+
+def test_status_and_evaluation_never_mix_live_and_catch_up(engine, version):  # noqa: F811
+    """Regression (audit 2026-12-02, views.py status): the trade count came from LIVE trades while expectancy and
+    profit came from ALL trades. Each group now carries its own count, expectancy and PnL."""
+    from app.paper_trading.views import status_view
+
+    s = settings(derivatives_enabled=True)
+    name = version("t-mix")
+    pe.freeze(engine, s, name, now=T0)
+    run = pe.start_run(engine, name, now=T0)["run_id"]
+    put(engine, [FLAT, (100, 104, 99, 103), (103, 106, 102, 105), (105, 116, 104, 115), FLAT])
+    pe.advance_run(engine, s, run, now=T0 + 5 * H + M, evaluator=Script({(BTC, T0 + H): ev("LONG")}))
+    trade = trades_view(engine, run)["trades"][0]
+    assert trade["decision_mode"] == "catch_up"
+    st = status_view(engine, now=T0 + 6 * H)["active_runs"][0]
+    assert not {"closed_trades", "expectancy_r", "net_profit", "max_drawdown_percent"} & set(st)  # nothing mixed
+    assert st["live"]["closed_trades"] == 0 and st["live"]["expectancy_r"] is None and st["live"]["net_pnl"] == 0
+    r = round(float(D(trade["r_net"])), 6)
+    assert st["catch_up"]["closed_trades"] == 1 and st["catch_up"]["expectancy_r"] == r
+    assert st["catch_up"]["net_pnl"] == D(trade["net_pnl"]) and st["catch_up"]["profit_factor"] is None
+    assert st["all_trades"]["closed_trades"] == 1 and st["all_trades"]["expectancy_r"] == r
+    o = evaluation_view(engine, run, now=T0 + 6 * H)["observed"]
+    assert set(o) == {"days", "live", "catch_up", "all_trades"}
+    assert o["catch_up"]["win_rate"] == 1.0 and o["live"]["win_rate"] is None
+    m = metrics_view(engine, run)["by_decision_mode"]
+    assert m["catch_up"]["costs"] > 0 and m["live"]["costs"] == 0
 
 
 def test_health_watches_the_run_symbols_and_the_macro_news_context(engine, version):  # noqa: F811
@@ -503,3 +530,16 @@ def test_the_instrument_list_is_fetched_once_per_collection_run():
     assert first.list_contracts() == second.list_contracts() == ["contracts"] and len(calls) == 1
     assert second.fetch_open_interest_history() == "delegated" and second.name == "okx"
     assert col.SharedContracts(Adapter(), {}).list_contracts() and len(calls) == 2  # a new run fetches again
+
+
+def test_historical_segments_are_never_presented_as_independent_out_of_sample():
+    """Regression (audit 2026-12-02): the later, already examined period was shown as plain "out_of_sample". The stored
+    key stays (results and run hashes are unchanged) but every view labels it and says it is not independent."""
+    from app.backtesting import views as bv
+    from app.research.instruments import SEGMENT_NAMES
+
+    assert bv.segment_info("out_of_sample") == {
+        "segment_label": bv.SEGMENT_LABELS["out_of_sample"], "independent_out_of_sample": False}
+    assert "NOT an independent out-of-sample" in bv.SEGMENT_LABELS["out_of_sample"]
+    assert all(not bv.segment_info(k)["independent_out_of_sample"] for k in bv.SEGMENTS)
+    assert SEGMENT_NAMES["out_of_sample"] == "later_period_seen"

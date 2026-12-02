@@ -347,6 +347,7 @@ def test_api(client):
     assert one["config"]["risk_percent"] == "0.5" and one["limitations"]
     m = get(client, f"/backtests/runs/{a}/metrics")
     assert (m["scenario"], m["segment"]) == ("base", "out_of_sample") and "win_rate_ci95" in m["metrics"]
+    assert m["independent_out_of_sample"] is False and "NOT an independent" in m["segment_label"]  # Stage 14.1
     assert get(client, f"/backtests/runs/{a}/metrics", scenario="stress", segment="in_sample")["scenario_costs"][
         "taker_fee_bps"] == 10.0
     tr = get(client, f"/backtests/runs/{a}/trades", segment="in_sample")

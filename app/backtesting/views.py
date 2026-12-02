@@ -15,6 +15,21 @@ from app.backtesting.service import LIMITATIONS, verify
 DISCLAIMER = ("Hypothetical simulation on stored historical data with assumed costs. Historical performance does not "
               "guarantee future results; win rates and scores are not probabilities.")
 SEGMENTS = ("in_sample", "validation", "out_of_sample")
+# Stage 14.1 (audit 2026-12-02): "out_of_sample" stays the STORED key - it is part of every stored result and run hash
+# - but it is only the last, held-out segment of the run's own historical period. Every response that shows a segment
+# says so explicitly: a period that has been examined is not independent evidence (only forward data after a strategy
+# freeze is out-of-sample; see docs/STRATEGY_RESEARCH.md).
+SEGMENT_LABELS = {"in_sample": "training", "validation": "validation",
+                  "out_of_sample": "later period (held-out part of the same history) - NOT an independent out-of-sample "
+                                   "test"}
+SEGMENT_NOTE = ("'out_of_sample' is the stored name of a run's last segment, a holdout of the SAME historical data. Every "
+                "stored period has already been examined in research, so none of them is an independent "
+                "out-of-sample test; only forward data collected after a strategy freeze is.")
+
+
+def segment_info(segment: str) -> dict[str, Any]:
+    """The honest label of a stored segment key (independent_out_of_sample is always False for history)."""
+    return {"segment_label": SEGMENT_LABELS.get(segment, segment), "independent_out_of_sample": False}
 
 
 class ParamError(ValueError):
@@ -70,7 +85,8 @@ def run_view(repo: BacktestRepository, run_id: int) -> dict[str, Any] | None:
     res = r.result or {}
     return {"run": {**_compact(r), "config": r.config, "config_hash": r.config_hash, "parameters": r.parameters,
                     "data_fingerprint": r.data_fingerprint, "summary": r.summary,
-                    "segments": res.get("segments"), "cost_sensitivity": res.get("cost_sensitivity"),
+                    "segments": [{**sg, **segment_info(sg["name"])} for sg in res.get("segments") or []],
+                    "segment_note": SEGMENT_NOTE, "cost_sensitivity": res.get("cost_sensitivity"),
                     "walk_forward": res.get("walk_forward"), "limitations": res.get("limitations") or LIMITATIONS},
             "disclaimer": DISCLAIMER}
 
@@ -83,8 +99,8 @@ def metrics_view(repo: BacktestRepository, run_id: int, *, scenario: str | None 
     scenario, segment = _check(r, scenario, segment)
     v = r.result["scenarios"][scenario][segment]
     return {"id": r.id, "scenario": scenario, "scenario_costs": r.config["scenarios"][scenario],
-            "segment": segment, "start": v["start"], "end": v["end"], "metrics": v["metrics"],
-            "decisions": v["decisions"], "disclaimer": DISCLAIMER}
+            "segment": segment, **segment_info(segment), "segment_note": SEGMENT_NOTE, "start": v["start"],
+            "end": v["end"], "metrics": v["metrics"], "decisions": v["decisions"], "disclaimer": DISCLAIMER}
 
 
 def trades_view(repo: BacktestRepository, run_id: int, *, scenario: str | None = None, segment: str | None = None,
@@ -96,7 +112,8 @@ def trades_view(repo: BacktestRepository, run_id: int, *, scenario: str | None =
     if not 1 <= limit <= 1000 or not 0 <= offset <= 1_000_000:
         raise ParamError("invalid_parameter", "limit must be 1..1000 and offset >= 0")
     rows, total = repo.trades(run_id, scenario=scenario, segment=segment, limit=limit, offset=offset)
-    return {"id": r.id, "scenario": scenario, "segment": segment, "count": len(rows), "total": total,
+    return {"id": r.id, "scenario": scenario, "segment": segment, **segment_info(segment), "count": len(rows),
+            "total": total,
             "offset": offset, "limit": limit, "trades": [t.record for t in rows], "disclaimer": DISCLAIMER}
 
 
@@ -124,7 +141,8 @@ def equity_view(repo: BacktestRepository, run_id: int, *, scenario: str | None =
         return None
     scenario, segment = _check(r, scenario, segment)
     v = r.result["scenarios"][scenario][segment]
-    return {"id": r.id, "scenario": scenario, "segment": segment, "initial_capital": r.config["initial_capital"],
+    return {"id": r.id, "scenario": scenario, "segment": segment, **segment_info(segment),
+            "initial_capital": r.config["initial_capital"],
             "curve": v["curve"], "drawdown": v["drawdown"],
             "basis": ("equity = realized cash; mtm_equity (at decisions) adds open positions at the last close; "
                       "drawdowns in the metrics are on mtm_equity"), "disclaimer": DISCLAIMER}
@@ -153,7 +171,8 @@ def compare_view(repo: BacktestRepository, run_ids: list[int], *, scenario: str 
             raise ParamError("not_found", f"no run {rid}")
         sc, seg = _check(r, scenario, segment)
         m = r.result["scenarios"][sc][seg]["metrics"]
-        rows.append({"id": r.id, "scenario": sc, "segment": seg, "start": r.start_at, "end": r.end_at,
+        rows.append({"id": r.id, "scenario": sc, "segment": seg, **segment_info(seg), "start": r.start_at,
+                     "end": r.end_at,
                      "symbols": r.symbols, "timeframes": r.timeframes, "rules_versions": r.rules_versions,
                      "config_hash": r.config_hash, **{k: m[k] for k in (
                          "trades", "net_profit", "pnl_before_costs", "return_percent", "expectancy_r",

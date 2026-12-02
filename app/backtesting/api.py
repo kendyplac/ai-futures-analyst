@@ -29,7 +29,9 @@ from app.derivatives.api import _error, exact_json
 router = APIRouter(prefix="/backtests", tags=["backtests"])
 _ID = Annotated[int, Path(ge=1)]
 _Scenario = Annotated[str | None, Query(max_length=24, description="cost scenario (default base)")]
-_Segment = Annotated[str | None, Query(max_length=16, description="in_sample, validation or out_of_sample")]
+_Segment = Annotated[str | None, Query(max_length=16, description=(
+    "in_sample (training), validation or out_of_sample (stored name of the later, held-out period of the same "
+    "history - NOT an independent out-of-sample test)"))]
 
 
 def _run(engine: Engine | None, build: Any) -> JSONResponse:
@@ -88,7 +90,8 @@ def backtests_run(run_id: _ID, engine: Annotated[Engine | None, Depends(get_engi
 @router.get("/runs/{run_id}/metrics")
 def backtests_metrics(run_id: _ID, engine: Annotated[Engine | None, Depends(get_engine)],
                       scenario: _Scenario = None, segment: _Segment = None) -> Any:
-    """Every metric of one scenario and segment (default: base, out-of-sample when the run has one)."""
+    """Every metric of one scenario and segment (default: base and the run's LAST segment, stored as out_of_sample:
+    a held-out part of the same history, labelled as NOT an independent out-of-sample test)."""
     return _run(engine, lambda repo: metrics_view(repo, run_id, scenario=scenario, segment=segment))
 
 

@@ -244,7 +244,15 @@ Versions stored on 2026-12-01:
 * net PnL, gross PnL (before costs), costs (fees, spread, slippage) and funding;
 * drawdown on the mark-to-market equity, profit factor, average win / loss in R, realized reward/risk, average MAE /
   MFE;
-* open positions and unrealized PnL.
+* open positions and unrealized PnL;
+* `by_decision_mode` (Stage 14.1): the same statistics separately for `live` and `catch_up` trades - closed trades,
+  expectancy (base, stress), net and gross PnL, costs, funding, win rate and profit factor of each group, never
+  mixed.
+
+**Live vs catch-up (Stage 14.1).** The verdict reads LIVE trades only. `evaluation ID` and `status` show three
+groups side by side: `live` (the verdict basis), `catch_up` (decided more than one bar late, e.g. after an outage)
+and `all_trades` (the whole simulated portfolio; the drawdown exists only at this level). No figure of one group is
+computed from another's trades.
 
 **`breakdown ID`** groups by symbol, timeframe, side, regime, higher-timeframe regime, volatility, exit reason, day
 and week, with weekly consistency. Groups under 30 trades are labelled descriptive.

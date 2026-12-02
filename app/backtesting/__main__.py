@@ -9,6 +9,8 @@
         [--signal-overrides JSON] [--risk-overrides JSON] [--seed 13] [--dry-run]
     python -m app.backtesting list [--status completed] [--rows 50]
     python -m app.backtesting show ID | metrics ID [--scenario base] [--segment out_of_sample]
+    # out_of_sample = the stored name of the later, held-out period of the same history: NOT an independent
+    # out-of-sample test (every response says so: segment_label, independent_out_of_sample = false)
     python -m app.backtesting trades ID [--scenario] [--segment] [--rows 100] [--offset 0]
     python -m app.backtesting decisions ID [--symbol] [--timeframe] [--segment] [--rows] [--offset]
     python -m app.backtesting equity ID [--scenario] [--segment] | analysis ID

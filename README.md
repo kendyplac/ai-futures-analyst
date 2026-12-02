@@ -82,7 +82,8 @@ macro data, and eventually send LONG / SHORT / NO TRADE signals to Telegram.
   * a deterministic trade simulation (next-open entries, stop-first on ambiguous bars, gaps, partial exits) with
     assumed optimistic / base / stress costs and funding;
   * one hypothetical account with the Stage 12.5 sizing;
-  * chronological in-sample / validation / out-of-sample segments and walk-forward windows;
+  * chronological training / validation / later segments (the later one is held-out history, NOT an independent
+    out-of-sample test) and walk-forward windows;
   * metrics with Wilson and bootstrap intervals, and a counterfactual rule analysis;
   * reproducible, verifiable stored runs (migration 0011).
 
@@ -661,7 +662,7 @@ python -m app.backtesting run --symbols BTC-USDT-SWAP,ETH-USDT-SWAP --timeframes
     --start 2026-11-03T00:00:00Z --end 2026-12-01T12:00:00Z \
     --in-sample-end 2026-11-17T00:00:00Z --validation-end 2026-11-24T00:00:00Z \
     --instrument BTC-USDT-SWAP=0.01,0.01,0.01,0.1 --instrument ETH-USDT-SWAP=0.1,0.01,0.01,0.01
-python -m app.backtesting metrics 1 --segment out_of_sample   # base costs; --scenario stress
+python -m app.backtesting metrics 1 --segment out_of_sample   # the later held-out period (NOT independent OOS)
 python -m app.backtesting analysis 1                   # what each rule did (counterfactual, in R)
 python -m app.backtesting verify 1 --replay            # integrity + re-run compared by hash
 curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?scenario=stress'

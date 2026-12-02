@@ -62,6 +62,10 @@ ADMISSION_RULES = [
 ]
 
 
+# stored backtest segment keys -> the names shown here ("out_of_sample" is a held-out part of already examined history)
+SEGMENT_NAMES = {"in_sample": "training", "validation": "validation", "out_of_sample": "later_period_seen"}
+
+
 class InstrumentError(ValueError):
     pass
 
@@ -402,7 +406,9 @@ def _coin_backtests(engine: Engine, symbol: str) -> list[dict[str, Any]]:
                                                 "profit_factor": met.get("profit_factor"),
                                                 "max_drawdown_percent": met.get("max_drawdown_percent")}
         out.append({"run_id": r.id, "timeframes": list(r.timeframes), "start": r.start_at, "end": r.end_at,
-                    "segments": rows})
+                    "segments": {SEGMENT_NAMES.get(k, k): v for k, v in rows.items()},
+                    "note": "training / validation / later_period_seen: all historical; none is an independent "
+                            "out-of-sample test"})
     return out
 
 

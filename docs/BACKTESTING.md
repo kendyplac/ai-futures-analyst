@@ -2,7 +2,7 @@
 
 A point-in-time historical replay of the PRODUCTION signal (Stages 11-12) and risk (Stage 12.5) engines on stored
 data, a deterministic simulation of the hypothetical trades with explicitly assumed costs, portfolio accounting on one
-hypothetical account, metrics with uncertainty, chronological in-sample / validation / out-of-sample segments, a rule
+hypothetical account, metrics with uncertainty, chronological training / validation / later (held-out) segments, a rule
 analysis, and reproducible, verifiable stored runs.
 
 **The purpose is to measure, not to find a profitable configuration:**
@@ -50,18 +50,23 @@ curl 'http://127.0.0.1:8000/backtests/runs/1/metrics?segment=out_of_sample'
    * Chronological, never shuffled:
      * in-sample: `[start, in_sample_end)`;
      * validation: `[in_sample_end, validation_end)`;
-     * out-of-sample: `[validation_end, end)`.
+     * later period, stored as `out_of_sample`: `[validation_end, end)`. It is a held-out part of the SAME history,
+       not an independent out-of-sample test: once the period has been examined (every stored period has been, see
+       [STRATEGY_RESEARCH.md](STRATEGY_RESEARCH.md)) it is no longer independent evidence. Since Stage 14.1 every
+       response that shows a segment carries `segment_label` and `independent_out_of_sample: false`; only forward
+       data collected after a strategy freeze is out-of-sample.
    * A decision belongs to the segment of its decision time.
    * Each segment is simulated on its OWN account starting at the initial capital, and its positions are closed by the
      segment's end. No segment's trades, equity or positions reach into another; this is tested by comparing
-     in-sample results with and without a later out-of-sample period.
-   * Without a split the whole period is one in-sample segment, labelled as such: no out-of-sample evidence.
+     in-sample results with and without a later period.
+   * Without a split the whole period is one in-sample segment, labelled as such: no held-out evidence.
 4. **Walk-forward** (`--walk-forward-days N`): consecutive windows of N days, each simulated independently (base
    costs). Windows of the same rules over time show stability; they are not an optimisation.
 5. **No tuning in this stage.** The rules are the production `signal-rules-1`, `signal-rules-intraday-1` and
    `risk-rules-1`, unchanged. Overrides (`--signal-overrides`, `--risk-overrides`) exist for controlled
    comparisons, and are stored with the run. Any future tuning must use the in-sample segment only, choose on the
-   validation segment, and leave the out-of-sample segment untouched until a final evaluation.
+   validation segment, and leave the later segment untouched until a final evaluation (once looked at, it is no
+   longer held out).
 
 ## Point-in-time guarantees
 
@@ -224,7 +229,7 @@ the raw direction (a copy, never a signal).
 |---|---|---|
 | `GET /backtests/runs` | `list` | runs, newest first (`status`, `limit`, `offset`) |
 | `GET /backtests/runs/{id}` | `show ID` | configuration, rule versions, parameters, fingerprint, summary, cost sensitivity, walk-forward, limitations |
-| `GET /backtests/runs/{id}/metrics` | `metrics ID` | every metric of a `scenario` (default base) and `segment` (default out-of-sample when present) |
+| `GET /backtests/runs/{id}/metrics` | `metrics ID` | every metric of a `scenario` (default base) and `segment` (default the later segment, stored as `out_of_sample`, labelled NOT independent) |
 | `GET /backtests/runs/{id}/trades` | `trades ID` | simulated trades with fills, costs and flags |
 | `GET /backtests/runs/{id}/decisions` | `decisions ID` | replayed decisions, NO TRADE included |
 | `GET /backtests/runs/{id}/equity` | `equity ID` | equity curve (realized and mark-to-market) and drawdown series |
@@ -251,10 +256,10 @@ the raw direction (a copy, never a signal).
 
 ## How to read the results
 
-* Look at the out-of-sample segment first, under the base and stress scenarios, together with its trade count and
-  intervals.
-* A positive in-sample result that does not survive out-of-sample, or survives only the optimistic costs, is not
-  evidence.
+* Read every segment under the base and stress scenarios, with its trade count and intervals. The later segment
+  (`out_of_sample` in the stored data) is NOT independent evidence once the period has been examined.
+* A positive training result that does not survive the later segment, or survives only the optimistic costs, is not
+  evidence; a later segment that looks good is not evidence either (it is the same, already examined history).
 * A run with fewer than 30 trades shows nothing.
 * Compare runs only on the same period and symbols, and never pick a configuration by its historical profit.
 
@@ -280,13 +285,13 @@ Net results in USDT. "Before costs" uses base-scenario sizes. R: expectancy in R
 |---|---|---|---|---|---|---|---|---|
 | 1H | in-sample 11-03 to 11-17 | 30 / 310 / 332 | 33 | +152.90 | +5.40 | -247.13 | +0.07 [-0.37, +0.49] | 2.69 % |
 | 1H | validation 11-17 to 11-24 | 26 / 153 / 157 | 17 | -17.74 | -72.20 | -160.73 | -0.10 [-0.61, +0.48] | 2.92 % |
-| 1H | out-of-sample 11-24 to 12-01 12:00 | 39 / 148 / 173 | 14 | +78.98 | +30.20 | -48.11 | +0.00 [-0.44, +0.46] | 1.56 % |
+| 1H | later (stored `out_of_sample`, not independent) 11-24 to 12-01 12:00 | 39 / 148 / 173 | 14 | +78.98 | +30.20 | -48.11 | +0.00 [-0.44, +0.46] | 1.56 % |
 | 15m | in-sample 11-17 to 11-24 | 0 / 386 / 958 | 41 | +349.85 | +73.69 | -374.08 | +0.06 [-0.30, +0.43] | 3.20 % |
 | 15m | validation 11-24 to 11-27 | 6 / 108 / 462 | 12 | +168.82 | +84.40 | -51.10 | +0.16 [-0.36, +0.62] | 1.41 % |
-| 15m | out-of-sample 11-27 to 12-01 12:00 | 2 / 130 / 732 | 17 | +97.69 | -66.20 | -333.06 | -0.11 [-0.64, +0.38] | 2.33 % |
+| 15m | later (stored `out_of_sample`, not independent) 11-27 to 12-01 12:00 | 2 / 130 / 732 | 17 | +97.69 | -66.20 | -333.06 | -0.11 [-0.64, +0.38] | 2.33 % |
 | 5m | in-sample 11-26 to 11-29 | 34 / 19 / 1675 | 12 | -1.36 | -135.09 | -353.15 | -0.30 [-0.89, +0.31] | 1.77 % |
 | 5m | validation 11-29 to 11-30 | 0 / 65 / 511 | 8 | +14.20 | -69.71 | -209.71 | -0.27 [-0.94, +0.46] | 2.28 % |
-| 5m | out-of-sample 11-30 to 12-01 12:00 | 17 / 55 / 792 | 9 | -48.47 | -152.50 | -324.67 | -0.53 [-1.19, +0.16] | 1.85 % |
+| 5m | later (stored `out_of_sample`, not independent) 11-30 to 12-01 12:00 | 17 / 55 / 792 | 9 | -48.47 | -152.50 | -324.67 | -0.53 [-1.19, +0.16] | 1.85 % |
 | 4H | 11-03 to 12-01 08:00 (all segments) | 0 / 0 / 340 | 0 | 0 | 0 | 0 | - | 0 |
 
 How to read these runs:
@@ -294,7 +299,7 @@ How to read these runs:
 * **Sample size.** Every segment has fewer than 50 trades. All are flagged "far too few for any conclusion", every
   bootstrap interval of expectancy in R includes 0, and no segment is evidence of an edge.
 * **Costs.** Under base costs, 1H and 15m are about break-even (the break-even cost is roughly 5-16 bp per side), and
-  stress costs make every segment negative. The 1H validation segment and the 5m out-of-sample segment are negative
+  stress costs make every segment negative. The 1H validation segment and the 5m later segment are negative
   even before costs.
 * **5m** is negative before costs in two of three segments, and the cost floor blocked most 5m signals
   (`volatility_below_cost_floor`).

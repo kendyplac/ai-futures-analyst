@@ -295,6 +295,24 @@ def _historical_reference(engine: Engine) -> list[dict[str, Any]]:
     return out
 
 
+def _mode_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Statistics of ONE group of closed trades (live or catch-up) from those trades only - never mixed with the
+    other group. Drawdown needs the portfolio equity curve and is reported for all trades only."""
+    r = [float(_D(t["r_net"])) for t in trades]
+    net = [_D(t["net_pnl"]) for t in trades]
+    won = sum((x for x in net if x > 0), Decimal(0))
+    lost = -sum((x for x in net if x < 0), Decimal(0))
+    costs = sum((_D(t.get("fees")) + _D(t.get("spread_cost")) + _D(t.get("slippage_cost")) for t in trades),
+                Decimal(0))
+    return {"closed_trades": len(trades), "expectancy_r": _r_stats(r),
+            "expectancy_r_stress": _r_stats([float(_D(t["stress"]["r_net"])) for t in trades if t.get("stress")]),
+            "net_pnl": sum(net, Decimal(0)),
+            "gross_pnl": sum((_D(t.get("gross_pnl")) for t in trades), Decimal(0)),
+            "costs": costs, "funding": sum((_D(t.get("funding")) for t in trades), Decimal(0)),
+            "win_rate": round(sum(1 for x in r if x > 0) / len(r), 6) if r else None,
+            "profit_factor": round(float(won / lost), 4) if lost else None}
+
+
 def metrics_view(engine: Engine, run_id: int) -> dict[str, Any]:
     from app.backtesting.metrics import trade_metrics
 
@@ -312,12 +330,8 @@ def metrics_view(engine: Engine, run_id: int) -> dict[str, Any]:
     losses = [x for x in r_net if x < 0]
     open_pos = _positions(engine, run_id, OPEN_STATUSES)
     modes = _decision_modes(engine, run_id)
-    by_mode = {}
-    for m in ("live", "catch_up"):
-        sel = [t for t, p in zip(trades, closed, strict=True) if modes.get(p.decision_id) == m]
-        by_mode[m] = {"closed_trades": len(sel), "expectancy_r": _r_stats([float(_D(t["r_net"])) for t in sel]),
-                      "expectancy_r_stress": _r_stats([float(_D(t["stress"]["r_net"])) for t in sel
-                                                       if t.get("stress")])}
+    by_mode = {m: _mode_stats([t for t, p in zip(trades, closed, strict=True) if modes.get(p.decision_id) == m])
+               for m in ("live", "catch_up")}
     for k in ("by_side", "by_timeframe", "by_symbol", "by_score", "by_regime", "by_risk_decision"):
         base.pop(k, None)
     return {"mode": SIMULATED, "run_id": run_id, "version": run.version, **base,
@@ -402,21 +416,32 @@ def evaluation_view(engine: Engine, run_id: int, *, now: datetime) -> dict[str, 
     verdict, level = verdict_for(n, days, ci, stress_mean)
     return {"mode": SIMULATED, "run_id": run_id, "version": run.version, "designation": sv.designation,
             "verdict": verdict, "level": level, "promotion": "never automatic",
-            "verdict_basis": "live decisions only; catch-up decisions are reported in all_trades / by_decision_mode",
-            "observed": {"closed_trades": n, "days": round(days, 2), "expectancy_r": live["expectancy_r"]["mean_r"],
-                         "expectancy_r_ci95": ci, "expectancy_r_stress": stress_mean,
-                         "all_trades": {"closed_trades": m["closed_trades"], "expectancy_r": m["expectancy_r"]},
-                         "by_decision_mode": m["by_decision_mode"],
-                         "net_profit": m["net_profit"], "pnl_before_costs": m["pnl_before_costs"],
-                         "max_drawdown_percent": m["max_drawdown_percent"], "profit_factor": m["profit_factor"],
-                         "win_rate": m["win_rate"], "win_rate_ci95": m["win_rate_ci95"],
-                         "realized_reward_risk": m["realized_reward_risk"]},
+            "verdict_basis": ("LIVE trades only; CATCH_UP trades (decided more than one bar late) are reported "
+                              "separately; ALL_TRADES is the whole simulated portfolio"),
+            "observed": {
+                "days": round(days, 2),
+                "live": {**_group(live), "expectancy_r_ci95": ci},
+                "catch_up": _group(m["by_decision_mode"]["catch_up"]),
+                "all_trades": {"closed_trades": m["closed_trades"], "expectancy_r": m["expectancy_r"],
+                               "net_profit": m["net_profit"], "pnl_before_costs": m["pnl_before_costs"],
+                               "max_drawdown_percent": m["max_drawdown_percent"],
+                               "profit_factor": m["profit_factor"], "win_rate": m["win_rate"],
+                               "win_rate_ci95": m["win_rate_ci95"],
+                               "realized_reward_risk": m["realized_reward_risk"],
+                               "note": "portfolio totals (live + catch-up); the drawdown exists only at this level"}},
             "thresholds": THRESHOLDS,
             "remaining": {"closed_trades": max(0, p["closed_trades"] - n), "days": max(0.0, round(p["days"] - days, 2))},
             "historical_baseline": _historical_reference(engine),
             "comparison_note": ("the historical baseline is the same production rules in Stage 13.5 backtests (seen "
                                 "data, assumed costs); it is a reference, not a benchmark the forward run must beat"),
             "caveats": CAVEATS}
+
+
+def _group(g: dict[str, Any]) -> dict[str, Any]:
+    """The flat summary of one trade group (live or catch-up) of ``metrics_view(...)["by_decision_mode"]``."""
+    return {"closed_trades": g["closed_trades"], "expectancy_r": g["expectancy_r"]["mean_r"],
+            "expectancy_r_stress": g["expectancy_r_stress"]["mean_r"], "net_pnl": g["net_pnl"],
+            "win_rate": g["win_rate"], "profit_factor": g["profit_factor"]}
 
 
 # ------------------------------------------------------------------ health and status
@@ -574,10 +599,12 @@ def status_view(engine: Engine, *, now: datetime) -> dict[str, Any]:
         r = run_view(engine, rid)
         ev = evaluation_view(engine, rid, now=now)
         m = metrics_view(engine, rid)
-        runs.append({**r, "verdict": ev["verdict"], "closed_trades": ev["observed"]["closed_trades"],
-                     "days": ev["observed"]["days"], "expectancy_r": m["expectancy_r"],
-                     "net_profit": m["net_profit"], "open_positions": m["open_positions"],
-                     "unrealized_pnl": m["unrealized_pnl"], "max_drawdown_percent": m["max_drawdown_percent"]})
+        o = ev["observed"]
+        runs.append({**r, "verdict": ev["verdict"], "verdict_basis": "LIVE trades only", "days": o["days"],
+                     "live": o["live"], "catch_up": o["catch_up"],
+                     "all_trades": {k: o["all_trades"][k] for k in ("closed_trades", "expectancy_r", "net_profit",
+                                                                     "max_drawdown_percent")},
+                     "open_positions": m["open_positions"], "unrealized_pnl": m["unrealized_pnl"]})
     h = health_view(engine, now=now)
     return {"mode": SIMULATED, "now": now, "active_runs": runs,
             "health": {"healthy": h["healthy"], "warnings": h["warnings"], "last_tick": h["last_tick"]},
